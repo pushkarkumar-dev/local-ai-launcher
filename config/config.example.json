@@ -1,0 +1,48 @@
+{
+  "_readme": "Copy to config.json and edit. Endpoints are tried in parallel. LMSTUDIO_URL / OLLAMA_URL / VLLM_URL replace a provider's list. Never put tokens here: 'api_key_env' names the environment variable that holds one. Set \"enabled\": false to hide an entry.",
+  "timeout_seconds": 3,
+  "min_context_tokens": 32768,
+  "endpoints": [
+    {
+      "provider": "lmstudio",
+      "name": "This machine",
+      "url": "http://localhost:1234",
+      "api_key_env": "LMSTUDIO_API_KEY"
+    },
+    {
+      "provider": "lmstudio",
+      "name": "LAN workstation",
+      "url": "http://192.168.1.50:1234",
+      "api_key_env": "LMSTUDIO_API_KEY"
+    },
+    {
+      "provider": "ollama",
+      "name": "This machine",
+      "url": "http://localhost:11434"
+    },
+    {
+      "provider": "vllm",
+      "name": "This machine",
+      "url": "http://localhost:8000",
+      "api_key_env": "VLLM_API_KEY"
+    },
+    {
+      "provider": "vllm",
+      "name": "LAN GPU server",
+      "url": "http://192.168.1.60:8000",
+      "api_key_env": "VLLM_API_KEY"
+    }
+  ],
+  "claude": {
+    "compat_shim": true,
+    "mcp": "ask",
+    "disable_experimental_betas": true,
+    "disable_nonessential_traffic": true,
+    "extra_env": {}
+  },
+  "codex": {
+    "compat_shim": true,
+    "auto_compact_percent": 80,
+    "extra_overrides": []
+  }
+}

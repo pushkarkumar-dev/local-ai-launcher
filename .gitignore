@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+.DS_Store
+
+# Your own server list and its backups stay local
+config/config.json
+config/config.json.*
+config/*.bak*
+
+# Personal notes and build plan (not part of the public project)
+task.md

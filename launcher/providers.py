@@ -1,0 +1,426 @@
+"""Inference providers.
+
+Each provider knows how to check a server, list the models that are loaded
+right now, and which base URLs the Claude (Anthropic Messages) and Codex
+(OpenAI Responses) integrations use.
+
+LM Studio and vLLM are implemented. Ollama is registered as a planned
+provider: doctor can see whether it answers, but the launchers refuse it
+until its class is written and tested.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Tuple
+
+from .common import HttpError, http_json, http_request, is_loopback_host, url_host, which
+from .config import Endpoint
+from .models import ModelInfo
+
+# Probe statuses
+RUNNING = "RUNNING"
+NOT_RUNNING = "NOT RUNNING"
+TIMEOUT = "TIMEOUT"
+AUTH_ERROR = "AUTH ERROR"
+UNSUPPORTED = "UNSUPPORTED"
+ERROR = "ERROR"
+PLANNED = "PLANNED"
+
+
+@dataclass
+class ProbeResult:
+    endpoint: Endpoint
+    status: str
+    detail: str = ""
+    hint: str = ""
+    models: List[ModelInfo] = field(default_factory=list)  # loaded models only
+    downloaded: List[str] = field(default_factory=list)    # on disk, not loaded
+
+    @property
+    def ok(self) -> bool:
+        return self.status == RUNNING
+
+
+@dataclass
+class EndpointCheck:
+    name: str
+    ok: Optional[bool]  # None = could not tell
+    detail: str
+
+
+class Provider:
+    id = ""
+    label = ""
+    implemented = False
+    placeholder_token = ""
+    start_hint = ""
+    upgrade_hint = ""  # shown when a required API route is missing
+
+    # --- auth -------------------------------------------------------------
+    def token(self, endpoint: Endpoint) -> Optional[str]:
+        value = os.environ.get(endpoint.api_key_env, "")
+        return value or None
+
+    def auth_headers(self, endpoint: Endpoint) -> Dict[str, str]:
+        tok = self.token(endpoint)
+        return {"Authorization": f"Bearer {tok}"} if tok else {}
+
+    # --- URLs -------------------------------------------------------------
+    def anthropic_base_url(self, endpoint: Endpoint) -> str:
+        return endpoint.url
+
+    def openai_base_url(self, endpoint: Endpoint) -> str:
+        return endpoint.url + "/v1"
+
+    # --- discovery --------------------------------------------------------
+    def probe(self, endpoint: Endpoint, timeout: float) -> ProbeResult:
+        raise NotImplementedError
+
+    def _network_failure(self, endpoint: Endpoint, err: HttpError) -> ProbeResult:
+        if err.kind == "refused":
+            return ProbeResult(endpoint, NOT_RUNNING, err.detail, hint=self.start_hint)
+        if err.kind == "timeout":
+            return ProbeResult(
+                endpoint, TIMEOUT, err.detail,
+                hint="The host did not answer in time. Check that it is on, that the "
+                     "server listens on the LAN (not only 127.0.0.1) and that its "
+                     "firewall allows this Mac.")
+        if err.kind == "dns":
+            return ProbeResult(endpoint, ERROR, err.detail,
+                               hint="Check the host name, or use the IP address.")
+        if err.kind == "unreachable":
+            return ProbeResult(endpoint, ERROR, err.detail,
+                               hint="Check the network route to that host.")
+        return ProbeResult(endpoint, ERROR, err.detail)
+
+    def _http_failure(self, endpoint: Endpoint, err: HttpError, path: str) -> ProbeResult:
+        if err.status in (401, 403):
+            if self.token(endpoint):
+                hint = (f"The token in ${endpoint.api_key_env} was rejected. Check it "
+                        f"against the server's API token settings.")
+            else:
+                hint = (f"The server requires an API token. Export it as "
+                        f"${endpoint.api_key_env} (never put it in the config file).")
+            return ProbeResult(endpoint, AUTH_ERROR, f"HTTP {err.status} on {path}", hint=hint)
+        if err.status == 404:
+            return ProbeResult(
+                endpoint, UNSUPPORTED, f"{path} not found (HTTP 404)",
+                hint=f"This does not look like a {self.label} server, or its version "
+                     f"is too old.")
+        return ProbeResult(endpoint, ERROR, f"HTTP {err.status} on {path}")
+
+    # --- compatibility ----------------------------------------------------
+    def check_route(self, endpoint: Endpoint, path: str, timeout: float) -> EndpointCheck:
+        """Check that a POST route exists without generating anything: an
+        empty body gets a validation error (400) from a route that exists.
+        No model is named, so nothing can be loaded."""
+        url = endpoint.url + path
+        try:
+            status, text = http_request("POST", url, body={}, headers=self.auth_headers(endpoint),
+                                        timeout=timeout)
+        except HttpError as e:
+            return EndpointCheck(path, None, e.detail)
+        if status in (401, 403):
+            return EndpointCheck(path, None, f"HTTP {status} (authentication)")
+        if status == 404 or "Unexpected endpoint" in text:
+            return EndpointCheck(path, False, "not supported by this server")
+        if status in (400, 422) or 200 <= status < 300:
+            return EndpointCheck(path, True, "available")
+        return EndpointCheck(path, None, f"HTTP {status}")
+
+
+class LMStudioProvider(Provider):
+    id = "lmstudio"
+    label = "LM Studio"
+    implemented = True
+    placeholder_token = "lmstudio"
+    start_hint = ("Start the LM Studio server (Developer tab, or `lms server start`). "
+                  "For a remote machine, enable 'Serve on Local Network' there.")
+    upgrade_hint = "Update LM Studio to the latest version."
+
+    MODELS_PATH = "/api/v1/models"
+
+    def probe(self, endpoint: Endpoint, timeout: float) -> ProbeResult:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            devices_future = None
+            if is_loopback_host(url_host(endpoint.url)):
+                devices_future = pool.submit(lm_link_devices)
+            try:
+                _, data = http_json("GET", endpoint.url + self.MODELS_PATH,
+                                    headers=self.auth_headers(endpoint), timeout=timeout)
+            except HttpError as e:
+                if e.kind == "http":
+                    return self._http_failure(endpoint, e, self.MODELS_PATH)
+                if e.kind == "invalid_json":
+                    return ProbeResult(endpoint, UNSUPPORTED,
+                                       f"{self.MODELS_PATH} did not return JSON",
+                                       hint=f"Is this really an LM Studio server?")
+                return self._network_failure(endpoint, e)
+            devices = devices_future.result() if devices_future else {}
+
+        if not isinstance(data, dict) or not isinstance(data.get("models"), list):
+            return ProbeResult(endpoint, UNSUPPORTED,
+                               f"unexpected response from {self.MODELS_PATH}",
+                               hint="LM Studio 0.4 or newer is required.")
+        models, downloaded = parse_lmstudio_models(data, devices)
+        detail = f"{len(models)} model{'s' if len(models) != 1 else ''} loaded"
+        return ProbeResult(endpoint, RUNNING, detail, models=models, downloaded=downloaded)
+
+
+def parse_lmstudio_models(data: dict, devices: Optional[Dict[str, str]] = None
+                          ) -> Tuple[List[ModelInfo], List[str]]:
+    """Turn GET /api/v1/models into (loaded LLM instances, downloaded LLM keys)."""
+    devices = devices or {}
+    loaded: List[ModelInfo] = []
+    downloaded: List[str] = []
+    for m in data.get("models", []):
+        if not isinstance(m, dict) or m.get("type") != "llm":
+            continue
+        key = m.get("key")
+        instances = m.get("loaded_instances") or []
+        if not instances:
+            if key:
+                downloaded.append(key)
+            continue
+        quant = m.get("quantization") or {}
+        caps = m.get("capabilities") or {}
+        for inst in instances:
+            if not isinstance(inst, dict) or not inst.get("id"):
+                continue
+            cfg = inst.get("config") or {}
+            reasoning = None
+            if "reasoning" in caps:
+                reasoning = bool(caps.get("reasoning"))
+            loaded.append(ModelInfo(
+                id=inst["id"],
+                provider="lmstudio",
+                display_name=m.get("display_name"),
+                model_key=key,
+                params=m.get("params_string"),
+                quantization=quant.get("name") if isinstance(quant, dict) else None,
+                context_length=_int_or_none(cfg.get("context_length")),
+                max_context_length=_int_or_none(m.get("max_context_length")),
+                size_bytes=_int_or_none(m.get("size_bytes")),
+                format=m.get("format"),
+                architecture=m.get("architecture"),
+                tool_use=caps.get("trained_for_tool_use") if "trained_for_tool_use" in caps else None,
+                vision=caps.get("vision") if "vision" in caps else None,
+                reasoning=reasoning,
+                device=devices.get(inst["id"]),
+            ))
+    return loaded, downloaded
+
+
+def _int_or_none(v) -> Optional[int]:
+    try:
+        return int(v) if v is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+LMS_DIRS = ("~/.lmstudio/bin",)
+
+
+def _run_json(argv: List[str], timeout: float = 5.0):
+    try:
+        out = subprocess.run(argv, capture_output=True, text=True, timeout=timeout,
+                             stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if out.returncode != 0:
+        return None
+    try:
+        return json.loads(out.stdout)
+    except ValueError:
+        return None
+
+
+def lm_link_devices() -> Dict[str, str]:
+    """Map loaded model identifier -> device label, using the read-only
+    `lms ps --json` and `lms link status --json`. Empty when unavailable."""
+    if os.environ.get("LOCAL_AI_LAUNCHER_NO_LMS") == "1":
+        return {}
+    lms = which("lms", LMS_DIRS)
+    if not lms:
+        return {}
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        ps_f = pool.submit(_run_json, [lms, "ps", "--json"])
+        link_f = pool.submit(_run_json, [lms, "link", "status", "--json"])
+        ps, link = ps_f.result(), link_f.result()
+    if not isinstance(ps, list):
+        return {}
+    names: Dict[str, str] = {}
+    local_id = None
+    if isinstance(link, dict):
+        local_id = link.get("deviceIdentifier")
+        for peer in link.get("peers") or []:
+            if isinstance(peer, dict) and peer.get("deviceIdentifier"):
+                names[peer["deviceIdentifier"]] = peer.get("deviceName") or peer["deviceIdentifier"]
+    out: Dict[str, str] = {}
+    for entry in ps:
+        if not isinstance(entry, dict) or not entry.get("identifier"):
+            continue
+        dev = entry.get("deviceIdentifier")
+        if not dev or dev == local_id:
+            out[entry["identifier"]] = "this Mac"
+        else:
+            out[entry["identifier"]] = f"{names.get(dev, dev)} (via LM Link)"
+    return out
+
+
+class VLLMProvider(Provider):
+    """vLLM's OpenAI-compatible server (`vllm serve`). It serves one model (or a
+    base model plus LoRA adapters) for its whole lifetime, so every model in
+    GET /v1/models is loaded, and max_model_len is the context it runs with.
+    The same server offers /v1/messages (Claude Code) and /v1/responses (Codex).
+
+    Hibana (owned_by "hibana") is accepted too: it also serves exactly one
+    loaded model and offers /v1/messages, but not /v1/responses, and it
+    doesn't report max_model_len (set context_tokens on the endpoint)."""
+
+    id = "vllm"
+    label = "vLLM"
+    implemented = True
+    placeholder_token = "vllm"
+    start_hint = ("Start vLLM on that machine (`vllm serve <model> --host 0.0.0.0 "
+                  "--port <port>`) and check the port in the URL.")
+    upgrade_hint = ("Update vLLM to a recent release (tested with 0.30.0). A Hibana server "
+                    "has no /v1/responses: use claude-local with it.")
+
+    MODELS_PATH = "/v1/models"
+    ACCEPTED_OWNERS = {"vllm", "hibana"}
+
+    def probe(self, endpoint: Endpoint, timeout: float) -> ProbeResult:
+        headers = self.auth_headers(endpoint)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            version_future = pool.submit(_vllm_version, endpoint.url, timeout)
+            try:
+                _, data = http_json("GET", endpoint.url + self.MODELS_PATH,
+                                    headers=headers, timeout=timeout)
+            except HttpError as e:
+                if e.kind == "http":
+                    return self._http_failure(endpoint, e, self.MODELS_PATH)
+                if e.kind == "invalid_json":
+                    return ProbeResult(endpoint, UNSUPPORTED,
+                                       f"{self.MODELS_PATH} did not return JSON",
+                                       hint="Is this really a vLLM server?")
+                return self._network_failure(endpoint, e)
+            version = version_future.result()
+
+        if not isinstance(data, dict) or not isinstance(data.get("data"), list):
+            return ProbeResult(endpoint, UNSUPPORTED,
+                               f"unexpected response from {self.MODELS_PATH}",
+                               hint="Is this really a vLLM server?")
+        # Other servers answer /v1/models too. LM Studio lists models there that
+        # are only downloaded, and asking for one would load it, so only
+        # entries vLLM itself owns are accepted.
+        owners = {m.get("owned_by") for m in data["data"] if isinstance(m, dict)}
+        if owners - self.ACCEPTED_OWNERS:
+            other = ", ".join(sorted(str(o) for o in owners - self.ACCEPTED_OWNERS))
+            return ProbeResult(endpoint, UNSUPPORTED,
+                               f"{self.MODELS_PATH} is not from vLLM (owned_by: {other})",
+                               hint="Use --provider lmstudio, or check the URL.")
+        models = parse_vllm_models(data)
+        for m in models:
+            if m.context_length is None and endpoint.context_tokens:
+                m.context_length = endpoint.context_tokens
+        detail = f"{len(models)} model{'s' if len(models) != 1 else ''} loaded"
+        if version:
+            detail += f" · vLLM {version}"
+        elif "hibana" in owners:
+            detail += " · Hibana"
+        return ProbeResult(endpoint, RUNNING, detail, models=models)
+
+
+def _vllm_version(url: str, timeout: float) -> Optional[str]:
+    """GET /version, which vLLM serves without authentication. None if absent."""
+    try:
+        _, data = http_json("GET", url + "/version", timeout=timeout)
+    except HttpError:
+        return None
+    v = data.get("version") if isinstance(data, dict) else None
+    return str(v) if v else None
+
+
+def _hf_repo(path: Optional[str]) -> Optional[str]:
+    """'…/models--nvidia--Some-Model/snapshots/…' -> 'nvidia/Some-Model'; a
+    path outside the Hugging Face cache is returned unchanged."""
+    if not path:
+        return None
+    m = re.search(r"models--([^/]+?)--([^/]+)", path)
+    return f"{m.group(1)}/{m.group(2)}" if m else path
+
+
+def parse_vllm_models(data: dict) -> List[ModelInfo]:
+    """Turn vLLM's GET /v1/models into ModelInfo entries. Only what vLLM
+    reports is filled in: the served name, max_model_len and the weights it
+    was started from (plus the base model for a LoRA adapter)."""
+    out: List[ModelInfo] = []
+    for m in data.get("data", []):
+        if not isinstance(m, dict) or not m.get("id"):
+            continue
+        extra: Dict[str, str] = {}
+        if m.get("parent"):
+            extra["LoRA adapter on"] = str(m["parent"])
+        weights = _hf_repo(m.get("root"))
+        if weights and weights != m["id"]:
+            extra["Weights"] = weights
+        out.append(ModelInfo(
+            id=m["id"],
+            provider="vllm",
+            context_length=_int_or_none(m.get("max_model_len")),
+            extra=extra,
+        ))
+    return out
+
+
+class PlannedProvider(Provider):
+    """A provider that is designed for but not implemented yet (phase 2).
+    probe() only reports whether something answers at its usual path."""
+
+    implemented = False
+
+    def __init__(self, pid: str, label: str, check_path: str):
+        self.id = pid
+        self.label = label
+        self.check_path = check_path
+
+    def probe(self, endpoint: Endpoint, timeout: float) -> ProbeResult:
+        try:
+            status, _ = http_request("GET", endpoint.url + self.check_path,
+                                     headers=self.auth_headers(endpoint), timeout=timeout)
+        except HttpError as e:
+            return ProbeResult(endpoint, PLANNED, f"not reachable ({e.detail})")
+        return ProbeResult(endpoint, PLANNED,
+                           f"answers on {self.check_path} (HTTP {status}); "
+                           f"launcher support is planned for phase 2")
+
+
+PROVIDERS: Dict[str, Provider] = {
+    "lmstudio": LMStudioProvider(),
+    "ollama": PlannedProvider("ollama", "Ollama", "/api/version"),
+    "vllm": VLLMProvider(),
+}
+
+
+def implemented_provider_ids() -> List[str]:
+    return [pid for pid, p in PROVIDERS.items() if p.implemented]
+
+
+def get_provider(pid: str) -> Provider:
+    return PROVIDERS[pid]
+
+
+def probe_all(endpoints: List[Endpoint], timeout: float) -> List[ProbeResult]:
+    """Probe endpoints in parallel, keeping their order."""
+    if not endpoints:
+        return []
+    with ThreadPoolExecutor(max_workers=min(8, len(endpoints))) as pool:
+        futures = [pool.submit(PROVIDERS[e.provider].probe, e, timeout) for e in endpoints]
+        return [f.result() for f in futures]
