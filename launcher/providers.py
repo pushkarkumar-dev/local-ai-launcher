@@ -282,7 +282,12 @@ class VLLMProvider(Provider):
 
     Hibana (owned_by "hibana") is accepted too: it also serves exactly one
     loaded model and offers /v1/messages, but not /v1/responses, and it
-    doesn't report max_model_len (set context_tokens on the endpoint)."""
+    doesn't report max_model_len (set context_tokens on the endpoint).
+
+    Basalt (owned_by "basalt") is accepted too: it offers /v1/messages and
+    /v1/responses, reports its context as meta.n_ctx, and can unload or put a
+    model to sleep, so only entries with status "loaded" that are not asleep
+    are offered. A request to any other entry could load it."""
 
     id = "vllm"
     label = "vLLM"
@@ -292,9 +297,10 @@ class VLLMProvider(Provider):
                   "--port <port>`) and check the port in the URL.")
     upgrade_hint = ("Update vLLM to a recent release (tested with 0.30.0). A Hibana server "
                     "has no /v1/responses: use claude-local with it.")
+    SERVER_NAMES = {"hibana": "Hibana", "basalt": "Basalt"}
 
     MODELS_PATH = "/v1/models"
-    ACCEPTED_OWNERS = {"vllm", "hibana"}
+    ACCEPTED_OWNERS = {"vllm", "hibana", "basalt"}
 
     def probe(self, endpoint: Endpoint, timeout: float) -> ProbeResult:
         headers = self.auth_headers(endpoint)
@@ -324,18 +330,23 @@ class VLLMProvider(Provider):
         if owners - self.ACCEPTED_OWNERS:
             other = ", ".join(sorted(str(o) for o in owners - self.ACCEPTED_OWNERS))
             return ProbeResult(endpoint, UNSUPPORTED,
-                               f"{self.MODELS_PATH} is not from vLLM (owned_by: {other})",
+                               f"{self.MODELS_PATH} is not from vLLM, Hibana or Basalt "
+                               f"(owned_by: {other})",
                                hint="Use --provider lmstudio, or check the URL.")
-        models = parse_vllm_models(data)
+        models, not_loaded = parse_vllm_models(data)
         for m in models:
             if m.context_length is None and endpoint.context_tokens:
                 m.context_length = endpoint.context_tokens
         detail = f"{len(models)} model{'s' if len(models) != 1 else ''} loaded"
+        if not_loaded:
+            detail += f", {len(not_loaded)} not loaded"
         if version:
             detail += f" · vLLM {version}"
-        elif "hibana" in owners:
-            detail += " · Hibana"
-        return ProbeResult(endpoint, RUNNING, detail, models=models)
+        else:
+            names = [self.SERVER_NAMES[o] for o in sorted(owners) if o in self.SERVER_NAMES]
+            if names:
+                detail += " · " + ", ".join(names)
+        return ProbeResult(endpoint, RUNNING, detail, models=models, downloaded=not_loaded)
 
 
 def _vllm_version(url: str, timeout: float) -> Optional[str]:
@@ -357,13 +368,29 @@ def _hf_repo(path: Optional[str]) -> Optional[str]:
     return f"{m.group(1)}/{m.group(2)}" if m else path
 
 
-def parse_vllm_models(data: dict) -> List[ModelInfo]:
-    """Turn vLLM's GET /v1/models into ModelInfo entries. Only what vLLM
-    reports is filled in: the served name, max_model_len and the weights it
-    was started from (plus the base model for a LoRA adapter)."""
+def _vllm_entry_loaded(m: dict) -> bool:
+    """vLLM lists only loaded models and has no status field. Basalt adds
+    status.value and asleep: anything but "loaded" and awake is not loaded."""
+    status = m.get("status")
+    if isinstance(status, dict) and status.get("value") not in (None, "loaded"):
+        return False
+    if isinstance(status, str) and status != "loaded":
+        return False
+    return m.get("asleep") is not True
+
+
+def parse_vllm_models(data: dict) -> Tuple[List[ModelInfo], List[str]]:
+    """Turn GET /v1/models into (loaded models, ids listed but not loaded).
+    Only what the server reports is filled in: the served name, the context
+    (max_model_len, or Basalt's meta.n_ctx), the weights it was started from
+    (plus the base model for a LoRA adapter) and image input."""
     out: List[ModelInfo] = []
+    not_loaded: List[str] = []
     for m in data.get("data", []):
         if not isinstance(m, dict) or not m.get("id"):
+            continue
+        if not _vllm_entry_loaded(m):
+            not_loaded.append(str(m["id"]))
             continue
         extra: Dict[str, str] = {}
         if m.get("parent"):
@@ -371,13 +398,17 @@ def parse_vllm_models(data: dict) -> List[ModelInfo]:
         weights = _hf_repo(m.get("root"))
         if weights and weights != m["id"]:
             extra["Weights"] = weights
+        meta = m.get("meta") if isinstance(m.get("meta"), dict) else {}
+        arch = m.get("architecture") if isinstance(m.get("architecture"), dict) else {}
+        modalities = arch.get("input_modalities")
         out.append(ModelInfo(
             id=m["id"],
             provider="vllm",
-            context_length=_int_or_none(m.get("max_model_len")),
+            context_length=_int_or_none(m.get("max_model_len")) or _int_or_none(meta.get("n_ctx")),
+            vision=("image" in modalities) if isinstance(modalities, list) else None,
             extra=extra,
         ))
-    return out
+    return out, not_loaded
 
 
 class PlannedProvider(Provider):

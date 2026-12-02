@@ -13,6 +13,7 @@ local-ai-launcher doctor     # check CLIs, servers, loaded models and API compat
 | **LM Studio** (local, LAN, or remote devices through LM Link) | ✅ Phase 1: built and tested |
 | Ollama | Phase 2: planned. Shown by `doctor`; `--provider ollama` says "planned" |
 | **vLLM** (`vllm serve`, any machine on the LAN) | ✅ Phase 2: built and tested (vLLM 0.30.0, 2026-11-05) |
+| Hibana and **Basalt** servers (through the vLLM provider) | ✅ tested live (Hibana 2026-11-30, Basalt 0.6.2 2026-12-02) |
 
 Requirements: macOS or Linux, Python 3.9 or newer (standard library only), the `claude` and/or `codex` CLIs, and LM Studio 0.4 or newer or a vLLM server.
 
@@ -117,7 +118,7 @@ Only the ticked servers are loaded: `claude-local` copies their entries into a s
 
 After that it shows a summary (agent, server, API, model, context, MCP on/off, every environment variable it sets with secrets hidden, and the exact command) and asks `Launch now? [Y/n]`.
 
-- **No MCP question when you've already decided:** `--mcp`, `--no-mcp`, `--mcp-servers NAME,NAME`, your own `--strict-mcp-config` / `--mcp-config`, or `"mcp": "on"` / `"off"` under `"claude"` in `config/config.json` (`"pick"` goes straight to the checklist). With `--yes`, or without a terminal, MCP stays on and a `--no-mcp` tip is printed. `codex-local` has no MCP question (see Known limitations).
+- **No MCP question when you've already decided:** `--mcp`, `--no-mcp`, `--mcp-servers NAME,NAME`, your own `--strict-mcp-config` / `--mcp-config`, or `"mcp": "on"` / `"off"` under `"claude"` in `config/config.json` (`"pick"` goes straight to the checklist). With `--yes`, or without a terminal, MCP stays on and a `--no-mcp` tip is printed. `codex-local` asks no MCP question: its MCP servers, plugins and apps stay on unless you pass `--no-mcp` or set `"mcp": "off"` under `"codex"`.
 
 - **Keys:** ↑/↓ or j/k move, Enter selects, a number jumps straight to an item, q / Esc / Ctrl-C cancel (exit code 130, nothing launched).
 - **Only usable servers are offered:** the list and the server menu show only servers that are running with a model loaded (with `--model`, with that model loaded). The rest are counted in one line, e.g. `Not shown: 2 servers with no model loaded, 1 not reachable`; `local-ai-launcher doctor` lists them all.
@@ -134,6 +135,7 @@ claude-local --provider vllm --no-mcp           # the vLLM server(s) only
 claude-local --provider vllm --mcp-servers github,filesystem   # only these two MCP servers
 claude-local --url http://192.168.1.50:1234 --model qwen3.8-27b --yes -p "explain this repo"
 codex-local  --model qwen3.8-27b exec "summarise README.md"
+codex-local  --no-mcp exec "summarise README.md"   # without MCP servers, plugins and apps
 claude-local --dry-run              # show everything, launch nothing
 ```
 
@@ -146,8 +148,8 @@ claude-local --dry-run              # show everything, launch nothing
 | `--model ID` | ✓ | ✓ (also `-m`) | a model that is **already loaded** (skips the model menu) |
 | `--yes` | ✓ | ✓ | skip the final confirmation (and the MCP question; MCP stays on) |
 | `--dry-run` | ✓ | ✓ | print what would run, then exit |
-| `--mcp` | ✓ | – | load your MCP servers (skips the MCP question) |
-| `--no-mcp` | ✓ | – | don't load MCP servers (adds `--strict-mcp-config`); much faster locally (skips the MCP question) |
+| `--mcp` | ✓ | ✓ | load your MCP servers (skips the MCP question; for Codex, wins over `"mcp": "off"`) |
+| `--no-mcp` | ✓ | ✓ | Claude: don't load MCP servers (adds `--strict-mcp-config`; skips the MCP question). Codex: turn off every MCP server and plugin in `~/.codex/config.toml` and ChatGPT apps, for this run only. Much smaller prompts either way |
 | `--mcp-servers A,B` | ✓ | – | load only these MCP servers, by name (skips the MCP question); unknown names are an error that lists the available ones |
 | `--no-shim` | ✓ | ✓ | talk to the server directly, without the compatibility shim |
 | `-h`, `--help` | ✓ | ✓ | launcher help |
@@ -210,9 +212,19 @@ A `vllm serve` process serves one model (plus any LoRA adapters) for its whole l
 - **Weights:** the Hugging Face repo it was started from (from the `models--org--name` cache path), and the base model of a LoRA adapter
 - the vLLM version from `GET /version`
 
-vLLM doesn't report parameter count, quantization, size or memory use per model, so those are left out. The provider only accepts a server whose models are `owned_by: "vllm"` or `"hibana"`. LM Studio also answers `/v1/models`, but lists downloaded models there, and asking for one would load it.
+vLLM doesn't report parameter count, quantization, size or memory use per model, so those are left out. The provider only accepts a server whose models are `owned_by: "vllm"`, `"hibana"` or `"basalt"`. LM Studio also answers `/v1/models`, but lists downloaded models there, and asking for one would load it.
 
 **Hibana** servers are used through the same `vllm` provider. A Hibana server serves one model, offers `/v1/messages` and `count_tokens`, and doesn't report `max_model_len`, so give its config entry a `"context_tokens"` value (e.g. `262144`). It has **no `/v1/responses`, so it works with `claude-local` only**; `codex-local` stops with an error. Tested 2026-11-30: `claude-local --provider vllm --no-mcp -p …` used the Read tool and answered correctly in 11 s.
+
+**Basalt** servers are used through the same `vllm` provider too. A Basalt server offers `/v1/messages`, `/v1/responses` and `count_tokens`, and reports its context as `meta.n_ctx`, so no `context_tokens` is needed. It can unload a model or put it to sleep, so the launcher offers only models whose `status` is `loaded` and that are not `asleep`. Requesting any other model could load it, so those count as not loaded (`--model` refuses them). Basalt accepts Claude Code's mid-conversation system messages and Codex's two developer messages directly. Model IDs with spaces (`Inkling 2 Mini`) work. Tested 2026-12-02 on Basalt 0.6.2 with Inkling 2 Mini (262K context):
+
+| Check | Result |
+|---|---|
+| `local-ai-launcher doctor` | ✅ all four routes available, generation checks HTTP 200 in 0.1 s / 0.2 s |
+| Live `claude-local --no-mcp -p …` (Read tool on a file) | ✅ correct answer in 7 s |
+| Live `codex-local exec …` (shell `cat` on a file) | ❌ with every MCP server and ChatGPT app on, Codex 0.172's first request was 414K tokens (766 KB, 722 KB of it tool definitions), over the 262K context; Basalt refused it with `context_length_exceeded` |
+| Live `codex-local --no-mcp exec …` (13 MCP servers, 13 plugins and apps off for the run) | ✅ first request 61 KB, correct answer in 4 s |
+| `~/.claude/settings.json`, `~/.codex/config.toml`, `~/.codex/auth.json` | ✅ byte-identical before and after |
 
 **Tested 2026-11-05** on a LAN vLLM server (vLLM 0.30.0, `qwen3.8-flash-next` = `nvidia/Qwen3.8-Flash-Next-NVFP4`, 256K context, reasoning and tool-call parsers on):
 
@@ -351,7 +363,8 @@ It reports:
 | `No models currently loaded…` | Load a model in LM Studio (or `lms load <key>`). The launcher never loads models. |
 | vLLM server `NOT RUNNING` / `TIMEOUT` | Start `vllm serve … --host 0.0.0.0 --port <port>` on that machine; check the port in the URL and its firewall. |
 | vLLM `UNSUPPORTED … not from vLLM` | That URL is another kind of server (for example LM Studio). Use `--provider lmstudio`, or omit `--provider` with `--url` to detect it. |
-| `codex-local`: `does not offer the OpenAI Responses API` | The server (for example Hibana) has no `/v1/responses`, Use `claude-local` with it. |
+| `codex-local`: `does not offer the OpenAI Responses API` | The server (for example Hibana) has no `/v1/responses`. Use `claude-local` with it. |
+| `codex-local`: `Codex ran out of room in the model's context window` with `tokens used 0` | The first request is bigger than the model's context: Codex sends every MCP server's, plugin's and app's tool definitions. Use `codex-local --no-mcp`, or set `"mcp": "off"` under `"codex"` in the config. |
 | vLLM tool calls come back as plain text | Start vLLM with `--enable-auto-tool-choice --tool-call-parser <parser for your model>`. |
 | `downloaded but not loaded` | Same as above, for the model you named with `--model`. |
 | `AUTH ERROR` | Export the server's token as `LMSTUDIO_API_KEY` (or the variable named in `api_key_env`). |
@@ -369,7 +382,7 @@ It reports:
 - **Quality and speed depend on the model.** Coding agents need strong tool calling and a large context. Small models loaded with a short context (e.g. 8B at 24K) fall below the 32K minimum.
 - **Startup is slower than the cloud.** The first Claude Code turn prefills about 20K tokens even with `--no-mcp` (85 s on the 27B model in testing; Codex: about 10K tokens, 50 s). The shim's local hop is negligible next to that.
 - **Changing models inside the session** (`/model` in Codex) to a model that isn't loaded can make LM Studio load it, which is outside the launcher's control. Disable JIT loading in LM Studio if you want to rule that out.
-- **`codex-local` has no `--no-mcp`.** Codex's MCP servers come from plugins, and `-c mcp_servers={}` doesn't remove them. With a dozen plugins and MCP servers configured, every Codex request was **about 85K prompt tokens** in the vLLM test on 2026-11-05.
+- **Codex's MCP servers, plugins and apps make every request big.** Their tool definitions were **about 85K prompt tokens** per request in the vLLM test on 2026-11-05; with Codex 0.172 and more servers the first request reached **414K tokens** on 2026-12-02, more than a 262K context. `codex-local --no-mcp` (or `"mcp": "off"` under `"codex"`) turns off, for that run only, ChatGPT apps and every MCP server and plugin in `$CODEX_HOME/config.toml` (default `~/.codex/config.toml`), with `-c …enabled=false` overrides; that request then was 61 KB. Servers from a project's own `.codex/config.toml` are left on. A name `-c` can't express (one with a dot) stops the launch with an error, because Codex would otherwise add a new, empty entry and fail with `invalid transport`.
 - **LM Studio's API doesn't report VRAM or RAM use** for loaded models, so the menu shows the model's file size instead. Other values are left out, never guessed.
 
 ---

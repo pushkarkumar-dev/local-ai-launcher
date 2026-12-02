@@ -175,13 +175,36 @@ VLLM_MODELS_PAYLOAD = {
 }
 
 
+BASALT_MODEL = "Inkling 2 Mini"
+
+
+def _basalt_entry(mid: str, status: str, asleep: bool = False) -> dict:
+    return {"id": mid, "object": "model", "created": 1796242030, "owned_by": "basalt",
+            "status": {"value": status}, "asleep": asleep, "meta": {"n_ctx": 262144},
+            "architecture": {"input_modalities": ["text", "image"],
+                             "output_modalities": ["text"]}}
+
+
+# Shaped after GET /v1/models of a live Basalt 0.6.2 server (2026-12-02),
+# plus an unloaded and a sleeping entry to test that neither is offered.
+BASALT_MODELS_PAYLOAD = {
+    "object": "list",
+    "data": [_basalt_entry(BASALT_MODEL, "loaded"),
+             _basalt_entry("Other Model", "unloaded"),
+             _basalt_entry("Sleepy Model", "loaded", asleep=True)],
+}
+
+
 class FakeVLLM:
     """A fake `vllm serve`, shaped after vLLM 0.30.0: GET /v1/models with
     owned_by "vllm" and max_model_len, GET /version (no auth), 400 for an empty
     POST to an existing route, 404 for unknown routes, 401 on a bad token.
 
     scenario: normal | one | small_ctx | hibana (owned_by "hibana", no
-    max_model_len, no /version, no /v1/responses: like a Hibana server)"""
+    max_model_len, no /version, no /v1/responses: like a Hibana server) |
+    basalt (owned_by "basalt", context in meta.n_ctx, status and asleep
+    fields, image input, no /version; one model loaded, one unloaded, one
+    asleep: like a Basalt server)"""
 
     def __init__(self, scenario: str = "normal", token: Optional[str] = None):
         self.scenario = scenario
@@ -210,7 +233,7 @@ class FakeVLLM:
                 outer.requests.append(("GET", self.path, None, self.headers.get("Authorization")))
                 if not self._auth_ok():
                     return self._send(401, {"error": "Unauthorized"})
-                if self.path == "/version" and outer.scenario != "hibana":
+                if self.path == "/version" and outer.scenario not in ("hibana", "basalt"):
                     return self._send(200, {"version": "0.30.0"})
                 if self.path.split("?")[0] == "/v1/models":
                     payload = json.loads(json.dumps(VLLM_MODELS_PAYLOAD))
@@ -221,6 +244,8 @@ class FakeVLLM:
                     if outer.scenario == "hibana":
                         payload["data"] = [{"id": VLLM_MODEL, "object": "model",
                                             "owned_by": "hibana", "root": VLLM_MODEL}]
+                    if outer.scenario == "basalt":
+                        payload = json.loads(json.dumps(BASALT_MODELS_PAYLOAD))
                     return self._send(200, payload)
                 return self._send(404, {"detail": "Not Found"})
 

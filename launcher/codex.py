@@ -11,6 +11,11 @@ load models, so it uses a plain provider definition instead.
 
 By default the provider points at the compatibility shim on 127.0.0.1, which
 merges Codex's two leading "developer" messages into one (see compat_shim.py).
+
+--no-mcp turns off, for this run only, every MCP server and plugin named in
+$CODEX_HOME/config.toml and ChatGPT apps, with `-c …enabled=false` overrides.
+Their tool definitions can make one request larger than a local model's whole
+context (414K tokens measured with Codex 0.172 on 2026-12-02).
 """
 
 from __future__ import annotations
@@ -46,6 +51,9 @@ Launcher options:
   --url URL         server to use, e.g. http://192.168.1.50:1234
   --model ID, -m ID a model that is already loaded (skips the model menu)
   --yes             skip the final confirmation
+  --no-mcp          turn off your MCP servers, plugins and ChatGPT apps for this
+                    run (much smaller prompts; Codex keeps its built-in tools)
+  --mcp             keep them on, even if the config says "mcp": "off"
   --no-shim         talk to the server directly, without the compatibility shim
   --dry-run         show what would be launched, then exit
   -h, --help        this help (use `codex-local -- --help` for Codex's help)
@@ -105,11 +113,116 @@ def build_overrides(target: Target, settings: Settings,
     return ov
 
 
+# --- MCP servers and plugins ----------------------------------------------
+
+_TABLE_RE = re.compile(r"^\s*\[\s*([^\[\]]+?)\s*\]\s*(#.*)?$")
+_KEY_RE = re.compile(r'^\s*("([^"]*)"|\'([^\']*)\'|([A-Za-z0-9_-]+))\s*=')
+_PART_RE = re.compile(r'\s*("([^"]*)"|\'([^\']*)\'|([A-Za-z0-9_@-]+))\s*(\.|$)')
+# A name Codex's `-c` parser can take unquoted: it splits the path on dots,
+# and keeps quotes as part of the name (which would add a new, empty entry).
+_SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9_@-]+$")
+
+
+def codex_config_path() -> str:
+    home = os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex")
+    return os.path.join(home, "config.toml")
+
+
+def _split_key_path(text: str) -> Optional[List[str]]:
+    parts: List[str] = []
+    pos = 0
+    while pos < len(text):
+        m = _PART_RE.match(text, pos)
+        if not m:
+            return None
+        parts.append(next(g for g in (m.group(2), m.group(3), m.group(4)) if g is not None))
+        pos = m.end()
+        if not m.group(5):
+            break
+    return parts
+
+
+def parse_codex_extensions(text: str) -> Tuple[List[str], List[str]]:
+    """(MCP server names, enabled plugin names) from a Codex config.toml.
+    Uses tomllib when this Python has it (3.11+), else a line-based reader that
+    understands [mcp_servers.NAME] / [plugins."NAME"] tables and inline
+    entries under [mcp_servers]."""
+    try:
+        import tomllib  # type: ignore[import-not-found]
+    except ImportError:
+        tomllib = None
+    if tomllib is not None:
+        try:
+            data = tomllib.loads(text)
+        except Exception:
+            data = None
+        if isinstance(data, dict):
+            servers = data.get("mcp_servers") if isinstance(data.get("mcp_servers"), dict) else {}
+            plugins = data.get("plugins") if isinstance(data.get("plugins"), dict) else {}
+            return (list(servers),
+                    [n for n, v in plugins.items()
+                     if not (isinstance(v, dict) and v.get("enabled") is False)])
+    servers: List[str] = []
+    plugins: Dict[str, bool] = {}
+    table: List[str] = []
+    for line in text.splitlines():
+        m = _TABLE_RE.match(line)
+        if m and not line.lstrip().startswith("[["):
+            table = _split_key_path(m.group(1)) or []
+            if len(table) >= 2 and table[0] == "mcp_servers" and table[1] not in servers:
+                servers.append(table[1])
+            if len(table) == 2 and table[0] == "plugins":
+                plugins.setdefault(table[1], True)
+            continue
+        k = _KEY_RE.match(line)
+        if not k:
+            continue
+        key = next(g for g in (k.group(2), k.group(3), k.group(4)) if g is not None)
+        if table == ["mcp_servers"] and key not in servers:
+            servers.append(key)
+        if len(table) == 2 and table[0] == "plugins" and key == "enabled":
+            plugins[table[1]] = "false" not in line.split("=", 1)[1].split("#")[0]
+    return servers, [n for n, on in plugins.items() if on]
+
+
+def no_mcp_overrides(path: Optional[str] = None) -> Tuple[List[str], List[str], List[str]]:
+    """(-c overrides, MCP server names, plugin names) that turn off ChatGPT
+    apps and every MCP server and plugin in the Codex config, for one run."""
+    path = path or codex_config_path()
+    try:
+        with open(path, encoding="utf-8") as f:
+            servers, plugins = parse_codex_extensions(f.read())
+    except OSError:
+        servers, plugins = [], []
+    for name in servers + plugins:
+        if not _SAFE_NAME_RE.match(name):
+            raise LauncherError(
+                f"--no-mcp can't turn off '{name}' from {path}: Codex's -c option can't "
+                f"name it (only letters, digits, '_', '-' and '@' work).",
+                hint="Turn it off in that file yourself, or run without --no-mcp.")
+    ov = ["features.apps=false"]
+    ov += [f"mcp_servers.{n}.enabled=false" for n in servers]
+    ov += [f"plugins.{n}.enabled=false" for n in plugins]
+    return ov, servers, plugins
+
+
+def mcp_mode(opts, settings: Settings) -> bool:
+    """True when MCP servers, plugins and apps stay on (Codex's default)."""
+    if opts.no_mcp:
+        return False
+    if opts.with_mcp:
+        return True
+    mode = settings.codex.get("mcp", "on")
+    if mode not in ("on", "off"):
+        raise LauncherError('codex.mcp in the config must be "on" or "off".')
+    return mode == "on"
+
+
 def build_launch(target: Target, settings: Settings, codex_path: str,
                  passthrough: List[str], base_env: Dict[str, str],
-                 base_url: Optional[str] = None
+                 base_url: Optional[str] = None, mcp_off: Optional[List[str]] = None
                  ) -> Tuple[List[str], Dict[str, str], List[Tuple[str, str]]]:
-    overrides = build_overrides(target, settings, base_url)
+    overrides = build_overrides(target, settings, base_url) + list(mcp_off or [])
     argv = [codex_path]
     for ov in overrides:
         argv += ["-c", ov]
@@ -163,7 +276,8 @@ def find_codex() -> str:
 def main(argv: Optional[List[str]] = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     try:
-        opts = split_args(argv, model_short_flag=True, extra_flags=("--no-shim",))
+        opts = split_args(argv, model_short_flag=True,
+                          extra_flags=("--no-shim", "--no-mcp", "--mcp"))
         if opts.help:
             sys.stdout.write(HELP)
             return 0
@@ -195,11 +309,25 @@ def main(argv: Optional[List[str]] = None) -> int:
                           f"{route.detail}")
 
         shim = bool(settings.codex.get("compat_shim", True)) and not opts.no_shim
+        mcp_on = mcp_mode(opts, settings)
+        mcp_off, servers, plugins = ([], [], []) if mcp_on else no_mcp_overrides()
         cmd, env, env_lines = build_launch(target, settings, codex_path, opts.passthrough,
                                            dict(os.environ),
-                                           base_url=SHIM_PLACEHOLDER if shim else None)
+                                           base_url=SHIM_PLACEHOLDER if shim else None,
+                                           mcp_off=mcp_off)
         ver = version_text.replace("codex-cli ", "") if version_text else ""
-        show_summary(ui, "OpenAI Codex", ver, target, PROTOCOL, display_command(cmd), env_lines)
+        if mcp_on:
+            mcp_row = "on: your MCP servers, plugins and ChatGPT apps (as in plain codex)"
+        else:
+            mcp_row = (f"off for this run: {len(servers)} MCP server"
+                       f"{'s' if len(servers) != 1 else ''}, {len(plugins)} plugin"
+                       f"{'s' if len(plugins) != 1 else ''}, ChatGPT apps")
+        show_summary(ui, "OpenAI Codex", ver, target, PROTOCOL, display_command(cmd), env_lines,
+                     extra_rows=[("MCP", mcp_row)])
+        if mcp_on:
+            ui.line(ui.style.dim("Tip: --no-mcp leaves out your MCP servers', plugins' and apps' "
+                                 "tool lists, which can be bigger than a local model's context."))
+            ui.line()
 
         if opts.dry_run:
             ui.line(STYLE.dim("Dry run: nothing launched."))
@@ -208,7 +336,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         if shim:
             port = start_compat_shim(target.endpoint.url)
             cmd, env, _ = build_launch(target, settings, codex_path, opts.passthrough,
-                                       dict(os.environ), base_url=f"http://127.0.0.1:{port}/v1")
+                                       dict(os.environ), base_url=f"http://127.0.0.1:{port}/v1",
+                                       mcp_off=mcp_off)
         ui.line(ui.style.green("Launching Codex…"))
         ui.line()
         sys.stdout.flush()

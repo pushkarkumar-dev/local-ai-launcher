@@ -246,7 +246,7 @@ def _model_not_loaded_error(wanted: str, probes: List[ProbeResult]) -> LauncherE
     downloaded = any(wanted.lower() in (d.lower() for d in p.downloaded) for p in probes)
     if downloaded:
         msg = f"Model '{wanted}' is downloaded but not loaded."
-        hint = ("Load it in LM Studio (or `lms load " + wanted + "`) and retry. "
+        hint = ("Load it on its server (in LM Studio: `lms load " + wanted + "`) and retry. "
                 "The launcher never loads or unloads models itself.")
     else:
         msg = f"Unsupported model identifier '{wanted}': it is not loaded on any reachable server."

@@ -21,10 +21,10 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from fakes import (EMPTY_PAYLOAD, LOADED_MODELS_PAYLOAD, VLLM_MODEL,  # noqa: E402
+from fakes import (BASALT_MODEL, BASALT_MODELS_PAYLOAD, EMPTY_PAYLOAD, LOADED_MODELS_PAYLOAD, VLLM_MODEL,  # noqa: E402
                    VLLM_MODELS_PAYLOAD, FakeLMStudio, FakeVLLM, TempDir, free_port,
                    make_fake_agent, write_config)
-from launcher.codex import toml_string  # noqa: E402
+from launcher.codex import no_mcp_overrides, parse_codex_extensions, toml_string  # noqa: E402
 from launcher.common import LauncherError, normalize_base_url  # noqa: E402
 from launcher.mcp_servers import (describe, find_servers,  # noqa: E402
                                   remove_stale_session_configs, write_session_config)
@@ -48,6 +48,7 @@ def clean_env(**extra) -> dict:
     env.update({"NO_COLOR": "1", "LOCAL_AI_LAUNCHER_NO_TTY": "1",
                 "LOCAL_AI_LAUNCHER_NO_LMS": "1",
                 "CLAUDE_CONFIG_DIR": os.path.join(_ISOLATED, "claude-home"),
+                "CODEX_HOME": os.path.join(_ISOLATED, "codex-home"),
                 "LOCAL_AI_LAUNCHER_STATE_DIR": os.path.join(_ISOLATED, "state")})
     env.update(extra)
     return env
@@ -223,8 +224,9 @@ class ParseTests(unittest.TestCase):
         self.assertIsNone(find_model(models, "google/gemma-4-31b"))
 
     def test_vllm_models(self):
-        models = parse_vllm_models(VLLM_MODELS_PAYLOAD)
+        models, not_loaded = parse_vllm_models(VLLM_MODELS_PAYLOAD)
         self.assertEqual([m.id for m in models], [VLLM_MODEL, "sql-lora"])
+        self.assertEqual(not_loaded, [])
         base, lora = models
         self.assertEqual(base.provider, "vllm")
         self.assertEqual(base.context_length, 262144)  # max_model_len = what it runs with
@@ -233,6 +235,72 @@ class ParseTests(unittest.TestCase):
         # vLLM doesn't report these; they are never invented
         for attr in ("params", "quantization", "size_bytes", "vram_bytes", "tool_use"):
             self.assertIsNone(getattr(base, attr), attr)
+
+    def test_basalt_models(self):
+        models, not_loaded = parse_vllm_models(BASALT_MODELS_PAYLOAD)
+        # Only the loaded, awake entry is offered: a request to the others could load them.
+        self.assertEqual([m.id for m in models], [BASALT_MODEL])
+        self.assertEqual(not_loaded, ["Other Model", "Sleepy Model"])
+        self.assertEqual(models[0].context_length, 262144)  # meta.n_ctx
+        self.assertTrue(models[0].vision)
+        self.assertIsNone(models[0].tool_use)
+
+    CODEX_TOML = '''model = "gpt-6.1"
+
+[projects."/tmp/x"]
+trust_level = "trusted"
+
+[plugins."video-kit@example-market"]
+enabled = true
+
+[plugins."old@market"]
+enabled = false   # already off
+
+[mcp_servers.repl_tool]
+command = "node"
+
+[mcp_servers.repl_tool.env]
+X = "1"
+
+[mcp_servers."upscaler"]
+url = "http://localhost:1/mcp"
+
+[mcp_servers]
+inline-one = { command = "x" }
+'''
+
+    def test_parse_codex_extensions(self):
+        expected = (["repl_tool", "upscaler", "inline-one"], ["video-kit@example-market"])
+        self.assertEqual(tuple(map(sorted, parse_codex_extensions(self.CODEX_TOML))),
+                         tuple(map(sorted, expected)))
+        # The line-based reader (Python 3.9 / 3.10) gives the same answer
+        saved = sys.modules.get("tomllib", "absent")
+        sys.modules["tomllib"] = None
+        try:
+            got = parse_codex_extensions(self.CODEX_TOML)
+        finally:
+            if saved == "absent":
+                del sys.modules["tomllib"]
+            else:
+                sys.modules["tomllib"] = saved
+        self.assertEqual(tuple(map(sorted, got)), tuple(map(sorted, expected)))
+
+    def test_no_mcp_overrides(self):
+        with TempDir() as d:
+            path = os.path.join(d, "config.toml")
+            with open(path, "w") as f:
+                f.write('[mcp_servers."upscaler"]\nurl = "u"\n[plugins."video-kit@example-market"]\nenabled = true\n')
+            ov, servers, plugins = no_mcp_overrides(path)
+            # Names go unquoted: Codex's -c keeps quotes as part of the name.
+            self.assertEqual(ov, ["features.apps=false", "mcp_servers.upscaler.enabled=false",
+                                  "plugins.video-kit@example-market.enabled=false"])
+            with open(path, "w") as f:
+                f.write('[mcp_servers."has.dot"]\nurl = "u"\n')
+            with self.assertRaises(LauncherError):
+                no_mcp_overrides(path)
+            # No config file: only apps are turned off
+            self.assertEqual(no_mcp_overrides(os.path.join(d, "missing.toml"))[0],
+                             ["features.apps=false"])
 
     def test_format(self):
         self.assertEqual(format_context(262144), "256K")
@@ -377,11 +445,11 @@ class EndToEnd(AgentHarness):
 
     def test_codex_rejects_claude_only_flags(self):
         with FakeLMStudio() as srv:
-            r = self.run_cmd("codex-local", ["--model", MODEL, "--yes", "--dry-run", "--no-mcp"],
-                             url=srv.url)
-            # --no-mcp is not a codex-local option, so it is passed through to codex
+            r = self.run_cmd("codex-local", ["--model", MODEL, "--yes", "--dry-run",
+                                             "--mcp-servers", "x"], url=srv.url)
+            # --mcp-servers is not a codex-local option, so it is passed through to codex
             self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertIn("--no-mcp", r.stderr)
+            self.assertIn("--mcp-servers x", r.stderr)
 
     def test_claude_token_stays_out_of_argv_and_output(self):
         with FakeLMStudio(token=TOKEN) as srv:
@@ -441,6 +509,41 @@ class EndToEnd(AgentHarness):
             self.assertFalse(any("env_key" in p for p in pairs))
             self.assertNotIn("--oss", argv)
             self.assertNotIn(API_KEY, r.stdout + r.stderr + json.dumps(argv))
+            self.assertEqual(srv.generation_or_load_requests(), [])
+
+    def test_codex_no_mcp(self):
+        home = os.path.join(self.tmp, "codex-home")
+        os.makedirs(home, exist_ok=True)
+        with open(os.path.join(home, "config.toml"), "w") as f:
+            f.write('[mcp_servers."image-server"]\ncommand = "x"\n'
+                    '[plugins."video-kit@example-market"]\nenabled = true\n')
+        with FakeLMStudio() as srv:
+            r = self.run_cmd("codex-local", ["--model", MODEL, "--yes", "--no-mcp", "exec", "hi"],
+                             url=srv.url, CODEX_HOME=home)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("off for this run: 1 MCP server, 1 plugin, ChatGPT apps", r.stderr)
+            argv = self.agent_record()["argv"]
+            for ov in ("features.apps=false", "mcp_servers.image-server.enabled=false",
+                       "plugins.video-kit@example-market.enabled=false"):
+                self.assertIn(ov, argv)
+                self.assertEqual(argv[argv.index(ov) - 1], "-c")
+            self.assertEqual(argv[-2:], ["exec", "hi"])
+            os.remove(self.out)
+            # Default: on, with a tip; nothing is turned off
+            r = self.run_cmd("codex-local", ["--model", MODEL, "--yes"], url=srv.url, CODEX_HOME=home)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("Tip: --no-mcp", r.stderr)
+            self.assertFalse(any("enabled=false" in a for a in self.agent_record()["argv"]))
+            os.remove(self.out)
+            # "mcp": "off" in the config, and --mcp wins over it
+            cfg = write_config(self.tmp, [{"provider": "lmstudio", "url": srv.url}],
+                               codex={"mcp": "off"})
+            r = self.run_cmd("codex-local", ["--model", MODEL, "--yes"], config=cfg, CODEX_HOME=home)
+            self.assertIn("features.apps=false", self.agent_record()["argv"])
+            os.remove(self.out)
+            r = self.run_cmd("codex-local", ["--model", MODEL, "--yes", "--mcp"], config=cfg,
+                             CODEX_HOME=home)
+            self.assertNotIn("features.apps=false", self.agent_record()["argv"])
             self.assertEqual(srv.generation_or_load_requests(), [])
 
     def test_codex_no_shim_points_at_server(self):
@@ -709,6 +812,30 @@ class VLLMEndToEnd(AgentHarness):
             r = self.run_cmd("claude-local", ["--yes"], config=self.vllm_config(srv.url))
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertNotIn("CLAUDE_CODE_MAX_CONTEXT_TOKENS", self.agent_record()["env"])
+
+    def test_basalt_server(self):
+        # Basalt: owned_by "basalt", meta.n_ctx, status/asleep, both APIs, a model id with spaces.
+        with FakeVLLM("basalt") as srv:
+            cfg = write_config(self.tmp, [{"provider": "vllm", "name": "Basalt", "url": srv.url}])
+            r = self.run_cmd("claude-local", ["--yes", "-p", "hi"], config=cfg)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("1 model loaded, 2 not loaded · Basalt", r.stderr)
+            rec = self.agent_record()
+            self.assertEqual(rec["env"]["ANTHROPIC_MODEL"], BASALT_MODEL)
+            self.assertEqual(rec["env"]["CLAUDE_CODE_MAX_CONTEXT_TOKENS"], "262144")
+            self.assertIn(BASALT_MODEL, rec["argv"])
+            os.remove(self.out)
+            r = self.run_cmd("codex-local", ["--yes"], config=cfg)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn('model="Inkling 2 Mini"', " ".join(self.agent_record()["argv"]))
+            os.remove(self.out)
+            # An unloaded or sleeping model is refused, never requested
+            for name in ("Other Model", "Sleepy Model"):
+                r = self.run_cmd("claude-local", ["--yes", "--model", name], config=cfg)
+                self.assertEqual(r.returncode, 1, name)
+                self.assertIn("downloaded but not loaded", r.stderr)
+                self.assertFalse(os.path.exists(self.out))
+            self.assertEqual(srv.generation_or_load_requests(), [])
 
     def test_context_tokens_never_overrides_the_server(self):
         with FakeVLLM("one") as srv:
