@@ -70,6 +70,8 @@ class Settings:
     claude: Dict[str, Any] = field(default_factory=dict)
     codex: Dict[str, Any] = field(default_factory=dict)
     config_path: Optional[Path] = None
+    # "mcp_tools": {"server": ["tool", "tool*"]}, for both launchers
+    mcp_tools: Dict[str, List[str]] = field(default_factory=dict)
 
     def endpoints_for(self, provider: str) -> List[Endpoint]:
         return [e for e in self.endpoints if e.provider == provider]
@@ -205,8 +207,10 @@ def load_settings() -> Settings:
     if not isinstance(claude, dict) or not isinstance(codex, dict):
         raise LauncherError("'claude' and 'codex' sections must be JSON objects.")
 
+    from .tool_filter import config_filters
     return Settings(endpoints=unique, timeout_seconds=timeout_f, min_context_tokens=min_ctx,
-                    claude=claude, codex=codex, config_path=path)
+                    claude=claude, codex=codex, config_path=path,
+                    mcp_tools=config_filters(data.get("mcp_tools")))
 
 
 def cli_endpoint(provider: str, url: str) -> Endpoint:

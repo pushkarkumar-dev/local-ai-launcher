@@ -185,14 +185,22 @@ def _basalt_entry(mid: str, status: str, asleep: bool = False) -> dict:
                              "output_modalities": ["text"]}}
 
 
-# Shaped after GET /v1/models of a live Basalt 0.6.2 server (2026-12-02),
-# plus an unloaded and a sleeping entry to test that neither is offered.
+# Shaped after GET /v1/models of a live Basalt server (0.6.2 on 2026-12-02,
+# main f374a95d on 2026-12-04), plus an unloaded and a sleeping entry (Basalt
+# swaps either in on request) and a failed one (never offered).
 BASALT_MODELS_PAYLOAD = {
     "object": "list",
     "data": [_basalt_entry(BASALT_MODEL, "loaded"),
              _basalt_entry("Other Model", "unloaded"),
-             _basalt_entry("Sleepy Model", "loaded", asleep=True)],
+             _basalt_entry("Sleepy Model", "loaded", asleep=True),
+             _basalt_entry("Broken Model", "failed")],
 }
+
+
+def is_route_check(body) -> bool:
+    """The launcher's deliberately invalid route-check body (never generates)."""
+    return (isinstance(body, dict) and isinstance(body.get("messages"), str)
+            and isinstance(body.get("input"), int))
 
 
 class FakeVLLM:
@@ -204,7 +212,9 @@ class FakeVLLM:
     max_model_len, no /version, no /v1/responses: like a Hibana server) |
     basalt (owned_by "basalt", context in meta.n_ctx, status and asleep
     fields, image input, no /version; one model loaded, one unloaded, one
-    asleep: like a Basalt server)"""
+    asleep, one failed; like Basalt main f374a95d it checks the model before
+    the path: a POST without one gets 404 "model is required" on every path,
+    and a known route generates for any body that only names a model)"""
 
     def __init__(self, scenario: str = "normal", token: Optional[str] = None):
         self.scenario = scenario
@@ -262,6 +272,16 @@ class FakeVLLM:
                 routes = ["/v1/messages", "/v1/messages/count_tokens"]
                 if outer.scenario != "hibana":
                     routes.append("/v1/responses")
+                if outer.scenario == "basalt":
+                    if not isinstance(body, dict) or not body.get("model"):
+                        return self._send(404, {"error": {"message": "model is required",
+                                                          "type": "invalid_request_error",
+                                                          "param": "model"}})
+                    if self.path.split("?")[0] not in routes:
+                        return self._send(404, {"error": {"code": "unknown_url"}})
+                    if is_route_check(body):
+                        return self._send(400, {"error": {"type": "invalid_request_error"}})
+                    return self._send(200, {"ok": True})
                 if self.path.split("?")[0] in routes:
                     if not body:
                         return self._send(400, {"error": {"type": "BadRequestError"}})
@@ -282,7 +302,13 @@ class FakeVLLM:
         self.httpd.server_close()
 
     def generation_or_load_requests(self) -> List[tuple]:
-        return [(m, p, b) for m, p, b, _ in self.requests if m == "POST" and b]
+        return [(m, p, b) for m, p, b, _ in self.requests
+                if m == "POST" and b and not is_route_check(b)]
+
+    def models_named(self) -> List[str]:
+        """Models named in POSTs (a request naming a model can make Basalt swap)."""
+        return [b["model"] for m, _, b, _ in self.requests
+                if m == "POST" and isinstance(b, dict) and "model" in b]
 
 
 FAKE_AGENT = r'''#!{python}

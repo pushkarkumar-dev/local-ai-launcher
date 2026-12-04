@@ -41,6 +41,13 @@ class ProbeResult:
     hint: str = ""
     models: List[ModelInfo] = field(default_factory=list)  # loaded models only
     downloaded: List[str] = field(default_factory=list)    # on disk, not loaded
+    # Not loaded, but the server swaps it in when a request names it (Basalt)
+    swappable: List[ModelInfo] = field(default_factory=list)
+
+    @property
+    def choices(self) -> List[ModelInfo]:
+        """Models a session can use: the loaded ones, then the swappable ones."""
+        return self.models + self.swappable
 
     @property
     def ok(self) -> bool:
@@ -54,7 +61,21 @@ class EndpointCheck:
     detail: str
 
 
+def _asks_for_model(text: str) -> bool:
+    """A JSON error that says the model is missing (Basalt answers so before
+    it looks at the path)."""
+    try:
+        err = json.loads(text).get("error")
+    except (ValueError, AttributeError):
+        return False
+    if not isinstance(err, dict):
+        return False
+    msg = str(err.get("message", "")).lower()
+    return err.get("param") == "model" or ("model" in msg and "required" in msg)
+
+
 class Provider:
+    MODEL_REQUIRED = "the server wants a model named before it checks the path"
     id = ""
     label = ""
     implemented = False
@@ -116,18 +137,26 @@ class Provider:
         return ProbeResult(endpoint, ERROR, f"HTTP {err.status} on {path}")
 
     # --- compatibility ----------------------------------------------------
-    def check_route(self, endpoint: Endpoint, path: str, timeout: float) -> EndpointCheck:
+    def check_route(self, endpoint: Endpoint, path: str, timeout: float,
+                    loaded_model: Optional[str] = None) -> EndpointCheck:
         """Check that a POST route exists without generating anything: an
         empty body gets a validation error (400) from a route that exists.
-        No model is named, so nothing can be loaded."""
+        No model is named, so nothing can be loaded. (loaded_model: see
+        VLLMProvider.check_route.)"""
+        return self._route_status(endpoint, path, {}, timeout)
+
+    def _route_status(self, endpoint: Endpoint, path: str, body: dict,
+                      timeout: float) -> EndpointCheck:
         url = endpoint.url + path
         try:
-            status, text = http_request("POST", url, body={}, headers=self.auth_headers(endpoint),
+            status, text = http_request("POST", url, body=body, headers=self.auth_headers(endpoint),
                                         timeout=timeout)
         except HttpError as e:
             return EndpointCheck(path, None, e.detail)
         if status in (401, 403):
             return EndpointCheck(path, None, f"HTTP {status} (authentication)")
+        if status == 404 and _asks_for_model(text):
+            return EndpointCheck(path, False, Provider.MODEL_REQUIRED)
         if status == 404 or "Unexpected endpoint" in text:
             return EndpointCheck(path, False, "not supported by this server")
         if status in (400, 422) or 200 <= status < 300:
@@ -302,6 +331,23 @@ class VLLMProvider(Provider):
     MODELS_PATH = "/v1/models"
     ACCEPTED_OWNERS = {"vllm", "hibana", "basalt"}
 
+    # Fields of the wrong type: a route that exists refuses this with 400
+    # before generating. (Basalt generates a reply to a body that only names a
+    # model, even without messages: tested 2026-12-04.)
+    INVALID_BODY = {"messages": "-", "input": 0, "max_tokens": 1}
+
+    def check_route(self, endpoint: Endpoint, path: str, timeout: float,
+                    loaded_model: Optional[str] = None) -> EndpointCheck:
+        """As Provider.check_route. Basalt (main f374a95d, 2026-12-04) checks
+        the model before the route: an empty body gets 404 "model: required"
+        on every path. Then the check is repeated naming a model that is
+        loaded already (so nothing loads or swaps), with INVALID_BODY."""
+        c = self._route_status(endpoint, path, {}, timeout)
+        if c.ok is False and loaded_model and c.detail == self.MODEL_REQUIRED:
+            body = dict(self.INVALID_BODY, model=loaded_model)
+            c = self._route_status(endpoint, path, body, timeout)
+        return c
+
     def probe(self, endpoint: Endpoint, timeout: float) -> ProbeResult:
         headers = self.auth_headers(endpoint)
         with ThreadPoolExecutor(max_workers=1) as pool:
@@ -333,11 +379,13 @@ class VLLMProvider(Provider):
                                f"{self.MODELS_PATH} is not from vLLM, Hibana or Basalt "
                                f"(owned_by: {other})",
                                hint="Use --provider lmstudio, or check the URL.")
-        models, not_loaded = parse_vllm_models(data)
-        for m in models:
+        models, swappable, not_loaded = parse_vllm_models(data)
+        for m in models + swappable:
             if m.context_length is None and endpoint.context_tokens:
                 m.context_length = endpoint.context_tokens
         detail = f"{len(models)} model{'s' if len(models) != 1 else ''} loaded"
+        if swappable:
+            detail += f", {len(swappable)} to swap in"
         if not_loaded:
             detail += f", {len(not_loaded)} not loaded"
         if version:
@@ -346,7 +394,8 @@ class VLLMProvider(Provider):
             names = [self.SERVER_NAMES[o] for o in sorted(owners) if o in self.SERVER_NAMES]
             if names:
                 detail += " · " + ", ".join(names)
-        return ProbeResult(endpoint, RUNNING, detail, models=models, downloaded=not_loaded)
+        return ProbeResult(endpoint, RUNNING, detail, models=models, downloaded=not_loaded,
+                           swappable=swappable)
 
 
 def _vllm_version(url: str, timeout: float) -> Optional[str]:
@@ -368,28 +417,39 @@ def _hf_repo(path: Optional[str]) -> Optional[str]:
     return f"{m.group(1)}/{m.group(2)}" if m else path
 
 
-def _vllm_entry_loaded(m: dict) -> bool:
-    """vLLM lists only loaded models and has no status field. Basalt adds
-    status.value and asleep: anything but "loaded" and awake is not loaded."""
+# A Basalt server holds one model at a time and swaps in the one a request
+# names (Basalt main f374a95d, 2026-12-04: "a request's model field swaps it
+# in", Qwen4 35B A3B ~25 s, Inkling 2 Mini ~55 s).
+SWAP_STATES = ("unloaded", "loading", "loaded")
+
+
+def _vllm_entry_state(m: dict) -> str:
+    """'loaded', 'swap' (Basalt swaps it in on request) or 'no'. vLLM lists
+    only loaded models and has no status field. Basalt adds status.value and
+    asleep: anything but "loaded" and awake is not loaded."""
     status = m.get("status")
-    if isinstance(status, dict) and status.get("value") not in (None, "loaded"):
-        return False
-    if isinstance(status, str) and status != "loaded":
-        return False
-    return m.get("asleep") is not True
+    value = status.get("value") if isinstance(status, dict) else status
+    if value in (None, "loaded") and m.get("asleep") is not True:
+        return "loaded"
+    if m.get("owned_by") == "basalt" and value in SWAP_STATES:
+        return "swap"
+    return "no"
 
 
-def parse_vllm_models(data: dict) -> Tuple[List[ModelInfo], List[str]]:
-    """Turn GET /v1/models into (loaded models, ids listed but not loaded).
-    Only what the server reports is filled in: the served name, the context
-    (max_model_len, or Basalt's meta.n_ctx), the weights it was started from
-    (plus the base model for a LoRA adapter) and image input."""
+def parse_vllm_models(data: dict) -> Tuple[List[ModelInfo], List[ModelInfo], List[str]]:
+    """Turn GET /v1/models into (loaded models, models Basalt swaps in when
+    asked, ids listed but not usable). Only what the server reports is filled
+    in: the served name, the context (max_model_len, or Basalt's meta.n_ctx;
+    0 while loading counts as unknown), the weights it was started from (plus
+    the base model for a LoRA adapter) and image input."""
     out: List[ModelInfo] = []
+    swap: List[ModelInfo] = []
     not_loaded: List[str] = []
     for m in data.get("data", []):
         if not isinstance(m, dict) or not m.get("id"):
             continue
-        if not _vllm_entry_loaded(m):
+        state = _vllm_entry_state(m)
+        if state == "no":
             not_loaded.append(str(m["id"]))
             continue
         extra: Dict[str, str] = {}
@@ -401,14 +461,18 @@ def parse_vllm_models(data: dict) -> Tuple[List[ModelInfo], List[str]]:
         meta = m.get("meta") if isinstance(m.get("meta"), dict) else {}
         arch = m.get("architecture") if isinstance(m.get("architecture"), dict) else {}
         modalities = arch.get("input_modalities")
-        out.append(ModelInfo(
+        if state == "swap":
+            extra["Not loaded"] = "the server swaps it in on the first request (up to a minute)"
+        (out if state == "loaded" else swap).append(ModelInfo(
             id=m["id"],
             provider="vllm",
-            context_length=_int_or_none(m.get("max_model_len")) or _int_or_none(meta.get("n_ctx")),
+            context_length=(_int_or_none(m.get("max_model_len"))
+                            or _int_or_none(meta.get("n_ctx")) or None),
             vision=("image" in modalities) if isinstance(modalities, list) else None,
+            swap_in=state == "swap",
             extra=extra,
         ))
-    return out, not_loaded
+    return out, swap, not_loaded
 
 
 class PlannedProvider(Provider):

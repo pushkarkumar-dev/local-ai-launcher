@@ -13,7 +13,7 @@ local-ai-launcher doctor     # check CLIs, servers, loaded models and API compat
 | **LM Studio** (local, LAN, or remote devices through LM Link) | ✅ Phase 1: built and tested |
 | Ollama | Phase 2: planned. Shown by `doctor`; `--provider ollama` says "planned" |
 | **vLLM** (`vllm serve`, any machine on the LAN) | ✅ Phase 2: built and tested (vLLM 0.30.0, 2026-11-05) |
-| Hibana and **Basalt** servers (through the vLLM provider) | ✅ tested live (Hibana 2026-11-30, Basalt 0.6.2 2026-12-02) |
+| Hibana and **Basalt** servers (through the vLLM provider) | ✅ tested live (Hibana 2026-11-30, Basalt 0.6.2 2026-12-02, Basalt two-model swap 2026-12-04) |
 
 Requirements: macOS or Linux, Python 3.9 or newer (standard library only), the `claude` and/or `codex` CLIs, and LM Studio 0.4 or newer or a vLLM server.
 
@@ -118,7 +118,9 @@ Only the ticked servers are loaded: `claude-local` copies their entries into a s
 
 After that it shows a summary (agent, server, API, model, context, MCP on/off, every environment variable it sets with secrets hidden, and the exact command) and asks `Launch now? [Y/n]`.
 
-- **No MCP question when you've already decided:** `--mcp`, `--no-mcp`, `--mcp-servers NAME,NAME`, your own `--strict-mcp-config` / `--mcp-config`, or `"mcp": "on"` / `"off"` under `"claude"` in `config/config.json` (`"pick"` goes straight to the checklist). With `--yes`, or without a terminal, MCP stays on and a `--no-mcp` tip is printed. `codex-local` asks no MCP question: its MCP servers, plugins and apps stay on unless you pass `--no-mcp` or set `"mcp": "off"` under `"codex"`.
+- **No MCP question when you've already decided:** `--mcp`, `--no-mcp`, `--mcp-servers NAME,NAME`, `--mcp-tools SERVER:TOOL,…`, your own `--strict-mcp-config` / `--mcp-config`, or `"mcp": "on"` / `"off"` under `"claude"` in `config/config.json` (`"pick"` goes straight to the checklist). With `--yes`, or without a terminal, MCP stays on and a `--no-mcp` tip is printed. `codex-local` asks no MCP question: its MCP servers, plugins and apps stay on unless you pass `--no-mcp` or set `"mcp": "off"` under `"codex"`.
+
+- **Only some tools of a server:** `--mcp-tools SERVER:TOOL,TOOL` keeps just those tools (see [Keeping only some tools](#keeping-only-some-tools-of-a-server---mcp-tools)).
 
 - **Keys:** ↑/↓ or j/k move, Enter selects, a number jumps straight to an item, q / Esc / Ctrl-C cancel (exit code 130, nothing launched).
 - **Only usable servers are offered:** the list and the server menu show only servers that are running with a model loaded (with `--model`, with that model loaded). The rest are counted in one line, e.g. `Not shown: 2 servers with no model loaded, 1 not reachable`; `local-ai-launcher doctor` lists them all.
@@ -136,6 +138,8 @@ claude-local --provider vllm --mcp-servers github,filesystem   # only these two 
 claude-local --url http://192.168.1.50:1234 --model qwen3.8-27b --yes -p "explain this repo"
 codex-local  --model qwen3.8-27b exec "summarise README.md"
 codex-local  --no-mcp exec "summarise README.md"   # without MCP servers, plugins and apps
+claude-local --mcp-tools 'comfy-gateway:queue_run,get_run,run_edit_image_qwen*'   # 7 of its 113 tools
+codex-local  --mcp-tools 'comfy-gateway:queue_run,get_run'   # the same for Codex; the rest is off
 claude-local --dry-run              # show everything, launch nothing
 ```
 
@@ -151,6 +155,7 @@ claude-local --dry-run              # show everything, launch nothing
 | `--mcp` | ✓ | ✓ | load your MCP servers (skips the MCP question; for Codex, wins over `"mcp": "off"`) |
 | `--no-mcp` | ✓ | ✓ | Claude: don't load MCP servers (adds `--strict-mcp-config`; skips the MCP question). Codex: turn off every MCP server and plugin in `~/.codex/config.toml` and ChatGPT apps, for this run only. Much smaller prompts either way |
 | `--mcp-servers A,B` | ✓ | – | load only these MCP servers, by name (skips the MCP question); unknown names are an error that lists the available ones |
+| `--mcp-tools SERVER:T,T` | ✓ | ✓ | keep only these tools of that server: names or shell wildcards (`*`, `?`, `[…]`). Repeat it for more servers. Alone, it loads only the servers it names (Codex: everything else off, as with `--no-mcp`); with `--mcp` or `--mcp-servers` it filters those. Command (stdio) servers only |
 | `--no-shim` | ✓ | ✓ | talk to the server directly, without the compatibility shim |
 | `-h`, `--help` | ✓ | ✓ | launcher help |
 
@@ -197,6 +202,7 @@ Servers are listed in `config/config.json` (created by `install.sh`; git-ignored
   ```
 
 - **MCP question:** `"claude": { "mcp": "ask" }` is the default. Use `"on"` or `"off"` to stop asking, or `"pick"` to go straight to the server checklist.
+- **Tools per server:** a top-level `"mcp_tools": { "comfy-gateway": ["queue_run", "get_run", "run_edit_image_qwen*"] }` filters that server in every session of either launcher that loads it. `--mcp-tools` for the same server replaces the list for that run.
 - **Other settings:** `LOCAL_AI_LAUNCHER_CONFIG=/path/to/config.json` uses another config file. `LOCAL_AI_LAUNCHER_TIMEOUT=5` changes the connection timeout in seconds.
 
 ### LM Studio and LM Link
@@ -216,7 +222,14 @@ vLLM doesn't report parameter count, quantization, size or memory use per model,
 
 **Hibana** servers are used through the same `vllm` provider. A Hibana server serves one model, offers `/v1/messages` and `count_tokens`, and doesn't report `max_model_len`, so give its config entry a `"context_tokens"` value (e.g. `262144`). It has **no `/v1/responses`, so it works with `claude-local` only**; `codex-local` stops with an error. Tested 2026-11-30: `claude-local --provider vllm --no-mcp -p …` used the Read tool and answered correctly in 11 s.
 
-**Basalt** servers are used through the same `vllm` provider too. A Basalt server offers `/v1/messages`, `/v1/responses` and `count_tokens`, and reports its context as `meta.n_ctx`, so no `context_tokens` is needed. It can unload a model or put it to sleep, so the launcher offers only models whose `status` is `loaded` and that are not `asleep`. Requesting any other model could load it, so those count as not loaded (`--model` refuses them). Basalt accepts Claude Code's mid-conversation system messages and Codex's two developer messages directly. Model IDs with spaces (`Inkling 2 Mini`) work. Tested 2026-12-02 on Basalt 0.6.2 with Inkling 2 Mini (262K context):
+**Basalt** servers are used through the same `vllm` provider too. A Basalt server offers `/v1/messages`, `/v1/responses` and `count_tokens`, and reports its context as `meta.n_ctx`, so no `context_tokens` is needed. It holds one model at a time and swaps in the model a request names. So besides the loaded model, the launcher offers the ones that are `unloaded`, `loading` or `asleep`, marked **[SWAPS IN]**. Picking one is the only way the launcher makes a server load a model:
+
+- Your session's first request swaps the model in (Basalt says about 25 s for Qwen4 35B A3B and about 55 s for Inkling 2 Mini) and unloads the one that was loaded. The launcher warns you before it starts.
+- Run one model at a time on a Basalt server. Two sessions on different models swap back and forth on every request.
+- With `--yes`, or without a terminal, and no `--model`, the loaded model is used. Entries with any other status (such as `failed`) are never offered.
+- The launcher's own checks never make it swap. Its route checks name only a model that is loaded already, with deliberately invalid fields, because Basalt checks the model before the path and generates a full reply to a body that only names a model.
+
+Basalt accepts Claude Code's mid-conversation system messages and Codex's two developer messages directly. Model IDs with spaces (`Inkling 2 Mini`) work. Tested 2026-12-02 on Basalt 0.6.2 with Inkling 2 Mini (262K context):
 
 | Check | Result |
 |---|---|
@@ -225,6 +238,17 @@ vLLM doesn't report parameter count, quantization, size or memory use per model,
 | Live `codex-local exec …` (shell `cat` on a file) | ❌ with every MCP server and ChatGPT app on, Codex 0.172's first request was 414K tokens (766 KB, 722 KB of it tool definitions), over the 262K context; Basalt refused it with `context_length_exceeded` |
 | Live `codex-local --no-mcp exec …` (13 MCP servers, 13 plugins and apps off for the run) | ✅ first request 61 KB, correct answer in 4 s |
 | `~/.claude/settings.json`, `~/.codex/config.toml`, `~/.codex/auth.json` | ✅ byte-identical before and after |
+
+Tested again 2026-12-04 on Basalt main f374a95d, serving Qwen4 35B A3B and Inkling 2 Mini on one port (both 256K, image input):
+
+| Check | Result |
+|---|---|
+| Route check with an empty body (before this change) | ❌ 404 "model is required" on every path, so `claude-local` stopped with "does not offer the Anthropic Messages API" |
+| `local-ai-launcher doctor --quick` | ✅ Qwen4 loaded, Inkling listed as [SWAPS IN], all three routes available |
+| Live `claude-local --model "Qwen4 35B A3B" --no-mcp -p …` (loaded) | ✅ shell command run, correct answer in 8 s |
+| Live `codex-local --model "Qwen4 35B A3B" --no-mcp exec …` (loaded) | ✅ correct answer in 5 s |
+| Live `claude-local --model "Inkling 2 Mini" --no-mcp -p …` (swap in) | ✅ warned, Inkling swapped in, Qwen4 unloaded, correct answer in 77 s |
+| Live `codex-local --model "Qwen4 35B A3B" --no-mcp exec …` (swap back) | ✅ warned, Qwen4 swapped back in, correct answer |
 
 **Tested 2026-11-05** on a LAN vLLM server (vLLM 0.30.0, `qwen3.8-flash-next` = `nvidia/Qwen3.8-Flash-Next-NVFP4`, 256K context, reasoning and tool-call parsers on):
 
@@ -385,6 +409,26 @@ It reports:
 - **Codex's MCP servers, plugins and apps make every request big.** Their tool definitions were **about 85K prompt tokens** per request in the vLLM test on 2026-11-05; with Codex 0.172 and more servers the first request reached **414K tokens** on 2026-12-02, more than a 262K context. `codex-local --no-mcp` (or `"mcp": "off"` under `"codex"`) turns off, for that run only, ChatGPT apps and every MCP server and plugin in `$CODEX_HOME/config.toml` (default `~/.codex/config.toml`), with `-c …enabled=false` overrides; that request then was 61 KB. Servers from a project's own `.codex/config.toml` are left on. A name `-c` can't express (one with a dot) stops the launch with an error, because Codex would otherwise add a new, empty entry and fail with `invalid transport`.
 - **LM Studio's API doesn't report VRAM or RAM use** for loaded models, so the menu shows the model's file size instead. Other values are left out, never guessed.
 
+### Keeping only some tools of a server (`--mcp-tools`)
+
+A local model has no tool search, so every tool of every loaded MCP server goes into every request in full. One server can be most of the prompt: comfy-gateway's 113 tools are 293 KB, about 77K tokens. `--mcp-tools` keeps only the tools a session needs:
+
+```bash
+claude-local --mcp-tools 'comfy-gateway:queue_run,get_run,describe_workflow,run_edit_image_qwen*'
+```
+
+- **How:** the server's command is wrapped in `launcher/mcp_filter.py`, a small stdio proxy that passes every message through but removes the other tools from the `tools/list` answer, and refuses a call to one of them. Patterns are shell wildcards, matched case-sensitively on the tool's own name (`queue_run`, not `mcp__comfy-gateway__queue_run`). A pattern that matches no tool is noted on the server's stderr.
+- **Claude Code:** with `--mcp-tools` alone, or with `--mcp-servers`, the picked servers go into the session file, the filtered ones wrapped. With `--mcp` (or "All MCP servers"), only the filtered servers go into a session file passed with `--mcp-config`, without `--strict-mcp-config`: an entry there replaces the same-named server from your config, so the rest load as usual.
+- **Codex:** the wrap is two `-c` overrides, `mcp_servers.NAME.command` and `.args`. With `--mcp-tools` alone, everything else is turned off as with `--no-mcp`, and the named servers are turned on. Reading the servers' commands from `config.toml` needs Python 3.11 or newer.
+- **Limits:** URL (HTTP) servers can't be filtered: naming one with `--mcp-tools` is an error, and one in `"mcp_tools"` is skipped with a warning. The server's own instructions (comfy-gateway's are 4 KB) still describe all of its tools.
+
+| Test (2026-12-03, Claude Code 2.1.335, Codex 0.172) | Result |
+|---|---|
+| Claude Code, comfy-gateway only, request recorded | 113 tools, 434 KB → `queue_run,get_run,describe_workflow,run_edit_image_qwen*`: 7 tools, 162 KB |
+| Claude Code, all 13 servers, comfy-gateway filtered with `--mcp-config` (not strict) | comfy-gateway loaded once, with its 7 tools; the other 12 servers unchanged |
+| Codex, comfy-gateway only, request recorded | the same 7 tools; request 79 KB |
+| Live `claude-local --model "Inkling 2 Mini" --mcp-tools comfy-gateway:list_workflows,get_queue -p …` (Basalt) | called `list_workflows` through the filter and saw only those 2 tools; 13 s |
+
 ---
 
 ## Project layout
@@ -399,6 +443,8 @@ local-ai-launcher/
   launcher/terminal_ui.py     arrow-key / numbered menus, confirmation
   launcher/selection.py       shared argument splitting, server/model selection, summary
   launcher/claude.py          claude-local
+  launcher/tool_filter.py     --mcp-tools / "mcp_tools": parsing and wrapping a server's command
+  launcher/mcp_filter.py      stdio proxy that keeps only some tools of an MCP server
   launcher/compat_shim.py     127.0.0.1 compatibility shim (system/developer messages)
   launcher/codex.py           codex-local
   launcher/doctor.py          local-ai-launcher doctor
@@ -412,5 +458,5 @@ Adding a provider means a new class in `providers.py` (see `VLLMProvider`): `pro
 ## Tests
 
 ```bash
-python3 -m unittest discover -s tests -v      # 72 tests, about 50 s, no real servers needed
+python3 -m unittest discover -s tests -v      # 98 tests, about 65 s, no real servers needed
 ```

@@ -26,6 +26,7 @@ class ModelInfo:
     tool_use: Optional[bool] = None
     vision: Optional[bool] = None
     reasoning: Optional[bool] = None
+    swap_in: bool = False                     # not loaded; the server loads it on request (Basalt)
     extra: Dict[str, str] = field(default_factory=dict)
 
     @property
@@ -70,7 +71,8 @@ def detail_lines(m: ModelInfo) -> List[str]:
 
     ctx = []
     if m.context_length is not None:
-        c = f"Context: {format_context(m.context_length)} loaded"
+        c = (f"Context: {format_context(m.context_length)} "
+             f"{'once swapped in' if m.swap_in else 'loaded'}")
         if m.max_context_length and m.max_context_length != m.context_length:
             c += f" (max {format_context(m.max_context_length)})"
         ctx.append(c)

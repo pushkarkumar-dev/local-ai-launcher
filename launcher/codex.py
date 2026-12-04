@@ -16,6 +16,11 @@ merges Codex's two leading "developer" messages into one (see compat_shim.py).
 $CODEX_HOME/config.toml and ChatGPT apps, with `-c …enabled=false` overrides.
 Their tool definitions can make one request larger than a local model's whole
 context (414K tokens measured with Codex 0.172 on 2026-12-02).
+
+--mcp-tools SERVER:TOOL,… (and "mcp_tools" in config.json) keeps only some
+tools of a stdio server by wrapping its command in mcp_filter.py, again with
+`-c` overrides (mcp_servers.NAME.command / .args). Alone, the flag turns off
+everything else the way --no-mcp does and keeps the servers it names.
 """
 
 from __future__ import annotations
@@ -29,9 +34,10 @@ from .common import (EXIT_CANCELLED, EXIT_ERROR, EXIT_USAGE, STYLE, Cancelled, L
                      cli_version, eprint, print_error, print_warning, shell_quote_cmd,
                      start_compat_shim, which)
 from .config import Settings, load_settings
-from .selection import (Target, confirm_launch, resolve_target, show_summary, split_args,
-                        wants_info_only)
+from .selection import (Target, confirm_launch, resolve_target, route_check_model, show_summary,
+                        split_args, wants_info_only)
 from .terminal_ui import TerminalUI
+from .tool_filter import Filters, cli_filters, is_stdio, merged, summary, wrap_command
 
 PROTOCOL = "OpenAI Responses API (/v1/responses)"
 PROVIDER_ID = "local_ai_launcher"
@@ -54,6 +60,14 @@ Launcher options:
   --no-mcp          turn off your MCP servers, plugins and ChatGPT apps for this
                     run (much smaller prompts; Codex keeps its built-in tools)
   --mcp             keep them on, even if the config says "mcp": "off"
+  --mcp-tools SERVER:TOOL,TOOL…
+                    keep only these tools of that MCP server (names or
+                    wildcards, e.g. comfy-gateway:queue_run,run_edit_image_qwen*);
+                    repeat it for more servers. Alone, it turns off everything
+                    else like --no-mcp and keeps the servers it names; with
+                    --mcp it filters those and leaves the rest on. "mcp_tools"
+                    in config/config.json filters every session that has the
+                    server on.
   --no-shim         talk to the server directly, without the compatibility shim
   --dry-run         show what would be launched, then exit
   -h, --help        this help (use `codex-local -- --help` for Codex's help)
@@ -206,6 +220,68 @@ def no_mcp_overrides(path: Optional[str] = None) -> Tuple[List[str], List[str], 
     return ov, servers, plugins
 
 
+def codex_servers(path: Optional[str] = None) -> Dict[str, Dict]:
+    """The [mcp_servers.*] tables of the Codex config (needs Python 3.11+)."""
+    path = path or codex_config_path()
+    try:
+        import tomllib  # type: ignore[import-not-found]
+    except ImportError:
+        raise LauncherError("--mcp-tools / \"mcp_tools\" with codex-local needs Python 3.11 or "
+                            "newer, to read the MCP servers' commands from config.toml.")
+    try:
+        with open(path, "rb") as f:
+            data = tomllib.load(f)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as e:
+        raise LauncherError(f"Could not read the MCP servers in {path}: {e}")
+    servers = data.get("mcp_servers")
+    if not isinstance(servers, dict):
+        return {}
+    return {str(k): v for k, v in servers.items() if isinstance(v, dict)}
+
+
+def filter_overrides(filters: Filters, cli: Filters, servers: Dict[str, Dict],
+                     path: Optional[str] = None) -> Tuple[List[str], Dict[str, List[str]]]:
+    """(-c overrides that wrap each filtered server's command, filters in
+    effect). Servers that are turned off in config.toml are skipped unless the
+    flag names them."""
+    path = path or codex_config_path()
+    ov: List[str] = []
+    used: Dict[str, List[str]] = {}
+    for name, pats in filters.items():
+        cfg = servers.get(name)
+        if cfg is None:
+            if name in cli:
+                raise LauncherError(f"--mcp-tools names '{name}', which is not an MCP server in "
+                                    f"{path}.", hint="Available: " + (", ".join(servers) or "none") + ".",
+                                    exit_code=EXIT_USAGE)
+            continue
+        if cfg.get("enabled") is False and name not in cli:
+            continue
+        if not is_stdio(cfg):
+            if name in cli:
+                raise LauncherError(f"--mcp-tools can't filter '{name}': it is a URL (HTTP) server, "
+                                    f"and only command (stdio) servers can be filtered.",
+                                    exit_code=EXIT_USAGE)
+            print_warning(f"mcp_tools.{name} in the config is ignored: '{name}' is a URL "
+                          f"server, and only command (stdio) servers can be filtered.")
+            continue
+        if not _SAFE_NAME_RE.match(name):
+            raise LauncherError(f"--mcp-tools can't filter '{name}': Codex's -c option can't name "
+                                f"it (only letters, digits, '_', '-' and '@' work).")
+        args = cfg.get("args") or []
+        if not isinstance(args, list):
+            raise LauncherError(f"mcp_servers.{name}.args in {path} is not a list.")
+        command, new_args = wrap_command(str(cfg["command"]), [str(a) for a in args], pats)
+        ov.append(f"mcp_servers.{name}.command={toml_string(command)}")
+        ov.append(f"mcp_servers.{name}.args=[" + ",".join(toml_string(a) for a in new_args) + "]")
+        if name in cli:
+            ov.append(f"mcp_servers.{name}.enabled=true")
+        used[name] = pats
+    return ov, used
+
+
 def mcp_mode(opts, settings: Settings) -> bool:
     """True when MCP servers, plugins and apps stay on (Codex's default)."""
     if opts.no_mcp:
@@ -277,7 +353,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     try:
         opts = split_args(argv, model_short_flag=True,
-                          extra_flags=("--no-shim", "--no-mcp", "--mcp"))
+                          extra_flags=("--no-shim", "--no-mcp", "--mcp", "--mcp-tools"))
         if opts.help:
             sys.stdout.write(HELP)
             return 0
@@ -298,7 +374,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         target = resolve_target(settings, opts, ui)
 
         route = target.provider.check_route(target.endpoint, "/v1/responses",
-                                            settings.timeout_seconds)
+                                            settings.timeout_seconds,
+                                            route_check_model(target))
         if route.ok is False:
             raise LauncherError(
                 f"{target.endpoint.url} does not offer the OpenAI Responses API "
@@ -309,22 +386,42 @@ def main(argv: Optional[List[str]] = None) -> int:
                           f"{route.detail}")
 
         shim = bool(settings.codex.get("compat_shim", True)) and not opts.no_shim
-        mcp_on = mcp_mode(opts, settings)
-        mcp_off, servers, plugins = ([], [], []) if mcp_on else no_mcp_overrides()
+        cli = cli_filters(opts.mcp_tools)
+        only_named = bool(cli) and not opts.with_mcp   # --mcp-tools alone
+        mcp_on = only_named or mcp_mode(opts, settings)
+        mcp_off, servers, plugins = (no_mcp_overrides() if only_named or not mcp_on
+                                     else ([], [], []))
+        used: Dict[str, List[str]] = {}
+        filters = merged(settings.mcp_tools, cli)
+        if mcp_on and filters:
+            all_servers = codex_servers()
+            if only_named:
+                filters = {n: p for n, p in filters.items() if n in cli}
+            wrap, used = filter_overrides(filters, cli, all_servers)
+            if only_named:
+                mcp_off = [o for o in mcp_off
+                           if not any(o == f"mcp_servers.{n}.enabled=false" for n in cli)]
+                servers = [n for n in servers if n not in cli]
+            mcp_off += wrap
         cmd, env, env_lines = build_launch(target, settings, codex_path, opts.passthrough,
                                            dict(os.environ),
                                            base_url=SHIM_PLACEHOLDER if shim else None,
                                            mcp_off=mcp_off)
         ver = version_text.replace("codex-cli ", "") if version_text else ""
-        if mcp_on:
+        if only_named:
+            mcp_row = (f"only {', '.join(cli)}; off for this run: {len(servers)} other MCP "
+                       f"server{'s' if len(servers) != 1 else ''}, {len(plugins)} plugin"
+                       f"{'s' if len(plugins) != 1 else ''}, ChatGPT apps")
+        elif mcp_on:
             mcp_row = "on: your MCP servers, plugins and ChatGPT apps (as in plain codex)"
         else:
             mcp_row = (f"off for this run: {len(servers)} MCP server"
                        f"{'s' if len(servers) != 1 else ''}, {len(plugins)} plugin"
                        f"{'s' if len(plugins) != 1 else ''}, ChatGPT apps")
         show_summary(ui, "OpenAI Codex", ver, target, PROTOCOL, display_command(cmd), env_lines,
-                     extra_rows=[("MCP", mcp_row)])
-        if mcp_on:
+                     extra_rows=[("MCP", mcp_row)]
+                     + ([("MCP tools", "only " + summary(used))] if used else []))
+        if mcp_on and not only_named:
             ui.line(ui.style.dim("Tip: --no-mcp leaves out your MCP servers', plugins' and apps' "
                                  "tool lists, which can be bigger than a local model's context."))
             ui.line()

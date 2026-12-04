@@ -224,9 +224,9 @@ class ParseTests(unittest.TestCase):
         self.assertIsNone(find_model(models, "google/gemma-4-31b"))
 
     def test_vllm_models(self):
-        models, not_loaded = parse_vllm_models(VLLM_MODELS_PAYLOAD)
+        models, swappable, not_loaded = parse_vllm_models(VLLM_MODELS_PAYLOAD)
         self.assertEqual([m.id for m in models], [VLLM_MODEL, "sql-lora"])
-        self.assertEqual(not_loaded, [])
+        self.assertEqual((swappable, not_loaded), ([], []))
         base, lora = models
         self.assertEqual(base.provider, "vllm")
         self.assertEqual(base.context_length, 262144)  # max_model_len = what it runs with
@@ -237,10 +237,15 @@ class ParseTests(unittest.TestCase):
             self.assertIsNone(getattr(base, attr), attr)
 
     def test_basalt_models(self):
-        models, not_loaded = parse_vllm_models(BASALT_MODELS_PAYLOAD)
-        # Only the loaded, awake entry is offered: a request to the others could load them.
+        models, swappable, not_loaded = parse_vllm_models(BASALT_MODELS_PAYLOAD)
+        # Loaded and awake: ready. Unloaded or asleep: Basalt swaps it in on request.
         self.assertEqual([m.id for m in models], [BASALT_MODEL])
-        self.assertEqual(not_loaded, ["Other Model", "Sleepy Model"])
+        self.assertEqual([m.id for m in swappable], ["Other Model", "Sleepy Model"])
+        self.assertIn("Not loaded", swappable[0].extra)
+        self.assertEqual(not_loaded, ["Broken Model"])
+        # Context 0 (Basalt while a model loads) is unknown, not zero
+        loading = {"data": [dict(BASALT_MODELS_PAYLOAD["data"][1], meta={"n_ctx": 0})]}
+        self.assertIsNone(parse_vllm_models(loading)[1][0].context_length)
         self.assertEqual(models[0].context_length, 262144)  # meta.n_ctx
         self.assertTrue(models[0].vision)
         self.assertIsNone(models[0].tool_use)
@@ -819,7 +824,8 @@ class VLLMEndToEnd(AgentHarness):
             cfg = write_config(self.tmp, [{"provider": "vllm", "name": "Basalt", "url": srv.url}])
             r = self.run_cmd("claude-local", ["--yes", "-p", "hi"], config=cfg)
             self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertIn("1 model loaded, 2 not loaded · Basalt", r.stderr)
+            self.assertIn("1 model loaded, 2 to swap in, 1 not loaded · Basalt", r.stderr)
+            self.assertNotIn("swaps it in", r.stderr)  # --yes keeps the loaded model
             rec = self.agent_record()
             self.assertEqual(rec["env"]["ANTHROPIC_MODEL"], BASALT_MODEL)
             self.assertEqual(rec["env"]["CLAUDE_CODE_MAX_CONTEXT_TOKENS"], "262144")
@@ -829,13 +835,24 @@ class VLLMEndToEnd(AgentHarness):
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertIn('model="Inkling 2 Mini"', " ".join(self.agent_record()["argv"]))
             os.remove(self.out)
-            # An unloaded or sleeping model is refused, never requested
+            # An unloaded or sleeping model is offered: the session's first request
+            # swaps it in. The launcher's own checks name only the loaded model.
             for name in ("Other Model", "Sleepy Model"):
-                r = self.run_cmd("claude-local", ["--yes", "--model", name], config=cfg)
-                self.assertEqual(r.returncode, 1, name)
-                self.assertIn("downloaded but not loaded", r.stderr)
-                self.assertFalse(os.path.exists(self.out))
+                for agent in ("claude-local", "codex-local"):
+                    r = self.run_cmd(agent, ["--yes", "--model", name], config=cfg)
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    self.assertIn(f"'{name}' is not loaded on Basalt", r.stderr)
+                    self.assertIn(f"unloads {BASALT_MODEL}", r.stderr)
+                    self.assertIn("(once swapped in)", r.stderr)
+                    self.assertIn(name, " ".join(self.agent_record()["argv"] +
+                                                 list(self.agent_record()["env"].values())))
+                    os.remove(self.out)
+            # A failed entry is refused, never requested
+            r = self.run_cmd("claude-local", ["--yes", "--model", "Broken Model"], config=cfg)
+            self.assertEqual(r.returncode, 1)
+            self.assertFalse(os.path.exists(self.out))
             self.assertEqual(srv.generation_or_load_requests(), [])
+            self.assertEqual(set(srv.models_named()), {BASALT_MODEL})
 
     def test_context_tokens_never_overrides_the_server(self):
         with FakeVLLM("one") as srv:

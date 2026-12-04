@@ -246,6 +246,10 @@ def check_servers(quick: bool) -> int:
                     info(f"  {d}")
                 for w in model_warnings(m, settings.min_context_tokens):
                     print(f"      {S.yellow('!')} {w}")
+            for m in p.swappable:
+                print(f"      {S.bold(m.title)} {S.yellow('[SWAPS IN]')}")
+                for d in detail_lines(m):
+                    info(f"  {d}")
 
             # Compatibility checks
             print(f"    {S.dim('API compatibility:')}")
@@ -260,7 +264,8 @@ def check_servers(quick: bool) -> int:
             for path, who, required in (("/v1/messages", "claude-local", True),
                                         ("/v1/responses", "codex-local", True),
                                         ("/v1/messages/count_tokens", "claude-local", False)):
-                c = prov.check_route(ep, path, settings.timeout_seconds)
+                c = prov.check_route(ep, path, settings.timeout_seconds,
+                                    p.models[0].id if p.models else None)
                 if c.ok:
                     ok(f"POST {path}: {c.detail} (used by {who})", indent=6)
                 elif c.ok is False and required:

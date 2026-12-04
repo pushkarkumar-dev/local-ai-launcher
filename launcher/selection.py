@@ -33,6 +33,7 @@ class LaunchOptions:
     with_mcp: bool = False
     no_shim: bool = False
     mcp_servers: Optional[str] = None   # --mcp-servers a,b (claude-local only)
+    mcp_tools: List[str] = field(default_factory=list)  # --mcp-tools SERVER:T,T (repeatable)
     passthrough: List[str] = field(default_factory=list)
 
 
@@ -56,7 +57,16 @@ def split_args(argv: List[str], model_short_flag: bool = False,
             opts.passthrough.extend(argv[i + 1:])
             break
         name, eq, val = a.partition("=")
-        if name in value_opts:
+        if name == "--mcp-tools" and name in extra_flags:
+            if not eq:
+                if i + 1 >= len(argv) or argv[i + 1] == "--":
+                    raise LauncherError(f"{name} needs a value.", exit_code=EXIT_USAGE)
+                val = argv[i + 1]
+                i += 1
+            if not val:
+                raise LauncherError(f"{name} needs a value.", exit_code=EXIT_USAGE)
+            opts.mcp_tools.append(val)
+        elif name in value_opts:
             if not eq:
                 if i + 1 >= len(argv) or argv[i + 1] == "--":
                     raise LauncherError(f"{name} needs a value.", exit_code=EXIT_USAGE)
@@ -85,6 +95,9 @@ def split_args(argv: List[str], model_short_flag: bool = False,
     if opts.mcp_servers is not None and (opts.no_mcp or opts.with_mcp):
         raise LauncherError("--mcp-servers already says which servers to load; drop "
                             "--mcp / --no-mcp.", exit_code=EXIT_USAGE)
+    if opts.mcp_tools and opts.no_mcp:
+        raise LauncherError("--mcp-tools picks tools of MCP servers, and --no-mcp turns them all "
+                            "off; use one of them.", exit_code=EXIT_USAGE)
     if opts.provider:
         opts.provider = opts.provider.strip().lower()
     return opts
@@ -266,6 +279,9 @@ def _server_item(p: ProbeResult) -> MenuItem:
 
 
 def _model_item(m: ModelInfo) -> MenuItem:
+    if m.swap_in:
+        return MenuItem(label=m.title, tag="[SWAPS IN]", tag_style="yellow",
+                        details=detail_lines(m))
     return MenuItem(label=m.title, details=detail_lines(m))
 
 
@@ -286,12 +302,15 @@ def resolve_target(settings: Settings, opts: LaunchOptions, ui: TerminalUI) -> T
     show_planned = opts.provider is None and not opts.url
 
     # Only servers that can be used right now are shown and offered: running,
-    # with a model loaded (with --model: with that model loaded).
+    # with a model loaded (with --model: with that model loaded), or a Basalt
+    # server that swaps the model in when asked. A server that has the model
+    # loaded wins over one that would have to swap it in.
     reachable = [p for p in probes if p.ok]
     if opts.model:
-        usable = [p for p in reachable if find_model(p.models, opts.model)]
+        usable = ([p for p in reachable if find_model(p.models, opts.model)]
+                  or [p for p in reachable if find_model(p.swappable, opts.model)])
     else:
-        usable = [p for p in reachable if p.models]
+        usable = [p for p in reachable if p.choices]
     if not usable:
         show_server_status(ui, probes, show_planned)
         if not reachable:
@@ -315,22 +334,42 @@ def resolve_target(settings: Settings, opts: LaunchOptions, ui: TerminalUI) -> T
     ui.line()
 
     # ---- model --------------------------------------------------------
+    choices = chosen.choices
     if opts.model:
-        model = find_model(chosen.models, opts.model)
+        model = find_model(choices, opts.model)
         assert model is not None
         ui.line(ui.style.green("✔ ") + ui.style.bold("Model: ") + model.id)
-    elif len(chosen.models) == 1:
-        model = chosen.models[0]
+    elif len(choices) == 1 or (len(chosen.models) == 1 and (opts.yes or not ui.interactive)):
+        model = choices[0]
+        note = "the only loaded model" if chosen.models else "the only model, not loaded yet"
         ui.line(ui.style.green("✔ ") + ui.style.bold("Model: ") + model.title +
-                ui.style.dim("  (the only loaded model)"))
+                ui.style.dim(f"  ({note})"))
     else:
-        idx = ui.select("Select a loaded model:", [_model_item(m) for m in chosen.models])
-        model = chosen.models[idx]
+        prompt = "Select a model:" if chosen.swappable else "Select a loaded model:"
+        idx = ui.select(prompt, [_model_item(m) for m in choices])
+        model = choices[idx]
     ui.line()
 
+    warnings = model_warnings(model, settings.min_context_tokens)
+    if model.swap_in:
+        warnings.insert(0, swap_warning(model, chosen))
     return Target(provider=PROVIDERS[chosen.endpoint.provider], endpoint=chosen.endpoint,
-                  model=model, probe=chosen,
-                  warnings=model_warnings(model, settings.min_context_tokens))
+                  model=model, probe=chosen, warnings=warnings)
+
+
+def swap_warning(model: ModelInfo, probe: ProbeResult) -> str:
+    loaded = ", ".join(m.id for m in probe.models)
+    text = (f"'{model.id}' is not loaded on {probe.endpoint.name}: the first request swaps it "
+            f"in, which can take a minute")
+    if loaded:
+        text += (f", and unloads {loaded}. Another session still using {loaded} would swap "
+                 f"it back on its next request, so run one model at a time on this server")
+    return text + "."
+
+
+def route_check_model(target: Target) -> Optional[str]:
+    """A model the server has loaded already, for Provider.check_route."""
+    return target.probe.models[0].id if target.probe.models else None
 
 
 # ----------------------------------------------------------------------------
@@ -350,7 +389,8 @@ def show_summary(ui: TerminalUI, agent: str, agent_version: str, target: Target,
         ("Model", m.id),
     ]
     if m.context_length:
-        rows.append(("Context", f"{format_context(m.context_length)} tokens (loaded)"))
+        how = "once swapped in" if m.swap_in else "loaded"
+        rows.append(("Context", f"{format_context(m.context_length)} tokens ({how})"))
     if m.device:
         rows.append(("Device", m.device))
     rows += extra_rows or []

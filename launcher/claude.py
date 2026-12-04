@@ -29,8 +29,9 @@ from .config import Settings, load_settings
 from .mcp_servers import (McpServer, describe, find_servers, load_last_choice,
                           remove_stale_session_configs, save_last_choice, session_config_path,
                           write_session_config)
-from .selection import (LaunchOptions, Target, confirm_launch, resolve_target, show_summary,
-                        split_args, wants_info_only)
+from .tool_filter import Filters, cli_filters, is_stdio, merged, summary, wrap_server
+from .selection import (LaunchOptions, Target, confirm_launch, resolve_target,
+                        route_check_model, show_summary, split_args, wants_info_only)
 from .terminal_ui import MenuItem, TerminalUI
 
 PROTOCOL = "Anthropic Messages API (/v1/messages)"
@@ -82,6 +83,13 @@ Launcher options:
   --no-mcp          don't load MCP servers (adds --strict-mcp-config); much
                     smaller prompts and faster local runs (skips the question)
   --mcp-servers A,B load only these MCP servers, by name (skips the question)
+  --mcp-tools SERVER:TOOL,TOOL…
+                    keep only these tools of that server (names or wildcards,
+                    e.g. comfy-gateway:queue_run,get_run,run_edit_image_qwen*);
+                    repeat it for more servers. Alone, it loads only the
+                    servers it names; with --mcp or --mcp-servers it filters
+                    those. "mcp_tools" in config/config.json does the same for
+                    every session that loads the server.
   --no-shim         talk to the server directly, without the compatibility shim
   --yes             skip the final confirmation (and the MCP question: MCP stays on)
   --dry-run         show what would be launched, then exit
@@ -192,6 +200,9 @@ def choose_mcp(settings: Settings, opts: LaunchOptions, ui: TerminalUI) -> McpCh
     if opts.mcp_servers is not None:
         return McpChoice("pick", "--mcp-servers",
                          _servers_by_name(opts.mcp_servers, find_servers()))
+    if opts.mcp_tools:
+        return McpChoice("pick", "--mcp-tools",
+                         _servers_by_name(",".join(cli_filters(opts.mcp_tools)), find_servers()))
     if "--strict-mcp-config" in opts.passthrough:
         return McpChoice("none", "your --strict-mcp-config")
     if any(a == "--mcp-config" or a.startswith("--mcp-config=") for a in opts.passthrough):
@@ -234,13 +245,52 @@ def choose_mcp(settings: Settings, opts: LaunchOptions, ui: TerminalUI) -> McpCh
     return McpChoice("pick", "menu", pick_servers(ui, available, remembered))
 
 
+def apply_tool_filters(mcp: McpChoice, filters: Filters,
+                       cli: Filters) -> Tuple[List[McpServer], Dict[str, List[str]]]:
+    """(servers for the session file, filters in effect). For "pick" that is
+    every picked server, the filtered ones wrapped; for "all", only the
+    filtered ones: a --mcp-config entry replaces the same-named server from
+    the user's config (Claude Code 2.1.335, tested 2026-12-03)."""
+    if mcp.mode == "none" or not filters:
+        return list(mcp.servers), {}
+    if mcp.mode == "all" and mcp.source.startswith("your "):
+        if cli:
+            raise LauncherError(f"--mcp-tools can't be combined with {mcp.source[5:]}.",
+                                exit_code=EXIT_USAGE)
+        return [], {}
+    loaded = mcp.servers if mcp.mode == "pick" else [s for s in find_servers()
+                                                     if not s.disabled_here]
+    names = {s.name for s in loaded}
+    missing = [n for n in cli if n not in names]
+    if missing:
+        raise LauncherError(f"--mcp-tools names {', '.join(missing)}, which "
+                            f"{'is' if len(missing) == 1 else 'are'} not loaded in this session.",
+                            hint="Add it to --mcp-servers, or drop --mcp-servers / --mcp.",
+                            exit_code=EXIT_USAGE)
+    out: List[McpServer] = []
+    used: Dict[str, List[str]] = {}
+    for s in loaded:
+        pats = filters.get(s.name)
+        if pats and not is_stdio(s.config) and s.name not in cli:
+            print_warning(f"mcp_tools.{s.name} in the config is ignored: '{s.name}' is a URL "
+                          f"server, and only command (stdio) servers can be filtered.")
+            pats = None
+        if pats:
+            out.append(McpServer(s.name, s.scope, wrap_server(s.name, s.config, pats),
+                                 s.disabled_here))
+            used[s.name] = pats
+        elif mcp.mode == "pick":
+            out.append(s)
+    return out, used
+
+
 def build_launch(target: Target, settings: Settings, claude_path: str,
                  passthrough: List[str], base_env: Dict[str, str],
-                 base_url: Optional[str] = None, no_mcp: bool = False,
+                 base_url: Optional[str] = None, strict_mcp: bool = False,
                  mcp_config: Optional[str] = None) -> Tuple[List[str], Dict[str, str], List[Tuple[str, str]]]:
     """Return (argv, child_env, env lines for display). Display lines never
     contain a real token. base_url replaces the server URL (used for the shim).
-    no_mcp adds --strict-mcp-config; mcp_config also adds --mcp-config FILE."""
+    strict_mcp adds --strict-mcp-config; mcp_config adds --mcp-config FILE."""
     model = target.model
     opts = settings.claude
     upstream = target.provider.anthropic_base_url(target.endpoint)
@@ -277,7 +327,7 @@ def build_launch(target: Target, settings: Settings, claude_path: str,
                       "settings file has no ANTHROPIC_* entries in 'env'.")
     else:
         argv += ["--settings", flag_settings]
-    if (no_mcp or mcp_config) and "--strict-mcp-config" not in passthrough:
+    if strict_mcp and "--strict-mcp-config" not in passthrough:
         argv.append("--strict-mcp-config")
     if mcp_config:
         argv += ["--mcp-config", mcp_config]
@@ -345,7 +395,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     try:
         opts = split_args(argv, extra_flags=("--mcp", "--no-mcp", "--mcp-servers",
-                                                   "--no-shim"))
+                                                   "--mcp-tools", "--no-shim"))
         if opts.help:
             sys.stdout.write(HELP)
             return 0
@@ -366,7 +416,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         target = resolve_target(settings, opts, ui)
 
         route = target.provider.check_route(target.endpoint, "/v1/messages",
-                                            settings.timeout_seconds)
+                                            settings.timeout_seconds,
+                                            route_check_model(target))
         if route.ok is False:
             raise LauncherError(
                 f"{target.endpoint.url} does not offer the Anthropic Messages API "
@@ -378,21 +429,26 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         shim = use_shim(settings, opts)
         mcp = choose_mcp(settings, opts, ui)
+        cli = cli_filters(opts.mcp_tools)
+        session_servers, used = apply_tool_filters(mcp, merged(settings.mcp_tools, cli), cli)
         # execve keeps this process id, so the session file is named after it.
-        mcp_file = (str(session_config_path(os.getpid()))
-                    if mcp.mode == "pick" and mcp.servers else None)
+        mcp_file = str(session_config_path(os.getpid())) if session_servers else None
         cmd, env, env_lines = build_launch(
             target, settings, claude_path, opts.passthrough, dict(os.environ),
-            base_url=SHIM_PLACEHOLDER if shim else None, no_mcp=mcp.strict,
+            base_url=SHIM_PLACEHOLDER if shim else None, strict_mcp=mcp.strict,
             mcp_config=mcp_file)
         ver = version_text.split(" (")[0] if version_text else ""
         total = len(find_servers()) if mcp.mode == "pick" else 0
+        rows = [("MCP", mcp.summary_row(total))]
+        if used:
+            rows.append(("MCP tools", "only " + summary(used)))
         show_summary(ui, "Claude Code", ver, target, PROTOCOL, display_command(cmd), env_lines,
-                     extra_rows=[("MCP", mcp.summary_row(total))])
+                     extra_rows=rows)
         if mcp.mode == "all" and mcp.source == "default":
-            ui.line(ui.style.dim("Tip: --no-mcp skips your MCP servers' tool lists, and "
-                                 "--mcp-servers NAME,NAME loads only those. Both make every "
-                                 "local request much smaller and faster."))
+            ui.line(ui.style.dim("Tip: --no-mcp skips your MCP servers' tool lists, "
+                                 "--mcp-servers NAME,NAME loads only those, and --mcp-tools "
+                                 "SERVER:TOOL,TOOL keeps only some tools. Each makes every "
+                                 "local request smaller and faster."))
             ui.line()
 
         if opts.dry_run:
@@ -407,12 +463,12 @@ def main(argv: Optional[List[str]] = None) -> int:
             save_last_choice(mcp.mode, names)
         remove_stale_session_configs()
         if mcp_file:
-            write_session_config(mcp.servers, os.getpid())
+            write_session_config(session_servers, os.getpid())
         if shim:
             port = start_compat_shim(target.provider.anthropic_base_url(target.endpoint))
             cmd, env, _ = build_launch(target, settings, claude_path, opts.passthrough,
                                        dict(os.environ), base_url=f"http://127.0.0.1:{port}",
-                                       no_mcp=mcp.strict, mcp_config=mcp_file)
+                                       strict_mcp=mcp.strict, mcp_config=mcp_file)
         ui.line(ui.style.green("Launching Claude Code…"))
         ui.line()
         sys.stdout.flush()

@@ -1,5 +1,5 @@
 {
-  "_readme": "Copy to config.json and edit. Endpoints are tried in parallel. LMSTUDIO_URL / OLLAMA_URL / VLLM_URL replace a provider's list. Never put tokens here: 'api_key_env' names the environment variable that holds one. Set \"enabled\": false to hide an entry.",
+  "_readme": "Copy to config.json and edit. Endpoints are tried in parallel. LMSTUDIO_URL / OLLAMA_URL / VLLM_URL replace a provider's list. Never put tokens here: 'api_key_env' names the environment variable that holds one. Set \"enabled\": false to hide an entry. \"mcp_tools\" keeps only some tools of an MCP server in every session, e.g. {\"comfy-gateway\": [\"queue_run\", \"get_run\", \"run_edit_image_qwen*\"]}.",
   "timeout_seconds": 3,
   "min_context_tokens": 32768,
   "endpoints": [
@@ -44,5 +44,6 @@
     "compat_shim": true,
     "auto_compact_percent": 80,
     "extra_overrides": []
-  }
+  },
+  "mcp_tools": {}
 }
