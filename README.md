@@ -157,6 +157,7 @@ claude-local --dry-run              # show everything, launch nothing
 | `--mcp-servers A,B` | ✓ | – | load only these MCP servers, by name (skips the MCP question); unknown names are an error that lists the available ones |
 | `--mcp-tools SERVER:T,T` | ✓ | ✓ | keep only these tools of that server: names or shell wildcards (`*`, `?`, `[…]`). Repeat it for more servers. Alone, it loads only the servers it names (Codex: everything else off, as with `--no-mcp`); with `--mcp` or `--mcp-servers` it filters those. Command (stdio) servers only |
 | `--no-shim` | ✓ | ✓ | talk to the server directly, without the compatibility shim |
+| `--no-web-search` | ✓ | – | don't add the `web_search` tool (see [Web search](#web-search-claude-local)) |
 | `-h`, `--help` | ✓ | ✓ | launcher help |
 
 **Everything else is passed to the agent unchanged and in order**, for example `claude-local --resume`, `claude-local --continue`, `claude-local --dangerously-skip-permissions` (only if *you* type it), or `codex-local resume --last`. A lone `--` ends the launcher's options: `claude-local -- --help` shows Claude's own help, and `codex-local -- exec --help` shows Codex's.
@@ -402,12 +403,43 @@ It reports:
 ## Known limitations
 
 - **Ollama is not built yet.** Its endpoints are configured and probed by `doctor`, but the launchers refuse them until the provider is implemented and tested.
-- **Server-side Anthropic tools don't run locally:** web search, web fetch through the API, and claude.ai connectors. Claude Code's local tools (Bash, Read, Edit, …) work.
+- **Server-side Anthropic tools don't run locally:** web search, web fetch through the API, and claude.ai connectors. Claude Code's local tools (Bash, Read, Edit, …) work, WebFetch included, and claude-local replaces web search with its own `web_search` tool (next section).
 - **Quality and speed depend on the model.** Coding agents need strong tool calling and a large context. Small models loaded with a short context (e.g. 8B at 24K) fall below the 32K minimum.
 - **Startup is slower than the cloud.** The first Claude Code turn prefills about 20K tokens even with `--no-mcp` (85 s on the 27B model in testing; Codex: about 10K tokens, 50 s). The shim's local hop is negligible next to that.
 - **Changing models inside the session** (`/model` in Codex) to a model that isn't loaded can make LM Studio load it, which is outside the launcher's control. Disable JIT loading in LM Studio if you want to rule that out.
 - **Codex's MCP servers, plugins and apps make every request big.** Their tool definitions were **about 85K prompt tokens** per request in the vLLM test on 2026-11-05; with Codex 0.172 and more servers the first request reached **414K tokens** on 2026-12-02, more than a 262K context. `codex-local --no-mcp` (or `"mcp": "off"` under `"codex"`) turns off, for that run only, ChatGPT apps and every MCP server and plugin in `$CODEX_HOME/config.toml` (default `~/.codex/config.toml`), with `-c …enabled=false` overrides; that request then was 61 KB. Servers from a project's own `.codex/config.toml` are left on. A name `-c` can't express (one with a dot) stops the launch with an error, because Codex would otherwise add a new, empty entry and fail with `invalid transport`.
 - **LM Studio's API doesn't report VRAM or RAM use** for loaded models, so the menu shows the model's file size instead. Other values are left out, never guessed.
+
+### Permission mode (claude-local)
+
+Claude Code 2.1.33x starts in **auto** mode by default. Auto mode asks a safety model about most tool calls, and in claude-local that request goes to the local model like every other one: on 2026-12-06 three checks of one `web_search` call took 2 min 25 s on Qwen4 35B A3B (LM Studio, via LM Link), then failed and blocked the call; a plain `ls` waited 31 s. So claude-local starts Claude Code with **`--permission-mode acceptEdits`**: file edits go through, commands outside your allow list ask. Shift+Tab still changes the mode inside the session.
+
+- `--permission-mode MODE` (or `--dangerously-skip-permissions`) passed to claude-local wins; `auto` prints a warning.
+- `"permission_mode"` under `"claude"` in the config: any mode, or `"keep"` for Claude Code's own default.
+- With the same question in acceptEdits, LM Studio received no safety-check requests; the remaining time was the model itself (about 60 tokens/s on that server, against 300+ on Basalt).
+
+### Web search (claude-local)
+
+Claude Code's built-in **WebSearch** is a server tool: Anthropic's API runs the search. A local model can't, so the tool comes back empty, with no error, and the model concludes there is nothing on the web. **WebFetch** is different: Claude Code downloads the page itself and the local model reads it, so it works as is.
+
+So claude-local hides the built-in WebSearch (`"permissions": {"deny": ["WebSearch"]}` in its `--settings`) and adds a **`web_search` tool**: `launcher/web_search_mcp.py`, a small stdio MCP server loaded in every session, also with `--no-mcp` (it adds a few hundred prompt tokens). Each search runs
+
+```bash
+claude -p "<search task>" --model haiku --tools WebSearch --strict-mcp-config --setting-sources "" …
+```
+
+with **your own Claude Code login** (your subscription; no API key, no separate bill; it counts towards your plan's usage), in an empty temporary folder, with no MCP servers or settings files, and with every `ANTHROPIC_*` / `CLAUDE_CODE_*` variable removed so it can't follow the local session's routing. Claude Haiku returns up to 10 results (title, URL, one line each); the local model then reads the pages it wants with WebFetch. Searches in parallel run in parallel.
+
+- **Config**, under `"claude"`: `"web_search": {"enabled": true, "model": "haiku", "timeout_seconds": 120}`, or `"web_search": false`. `--no-web-search` turns it off for one session. The built-in WebSearch stays hidden either way.
+- **Pre-approved** (`"permissions": {"allow": ["mcp__web-search__web_search"]}`), so it never waits for a prompt or an auto-mode check.
+- **Not with your own `--mcp-config`**: then claude-local adds nothing to it.
+- **Not signed in** (`claude` was never logged in to claude.ai): each search returns an error that says to run `claude` and `/login`. `--bare` can't be used for the search, because it never reads the subscription login.
+- **Privacy:** the search queries go to Anthropic; your code, prompts and the local model's answers don't.
+
+| Test (2026-12-05, Claude Code 2.1.337) | Result |
+|---|---|
+| Headless search alone (`claude -p … --model haiku --tools WebSearch`) | 5 real results with URLs in 10–12 s; Claude Code values it at about 1.3 US cents of plan usage |
+| `claude-local --no-mcp -p` on Basalt, Qwen4 35B A3B: "latest vLLM release, 2 headline changes, read the release page" | `web_search` → `WebFetch` on the GitHub releases page → a correct answer with sources, 30 s, 3 turns; the built-in WebSearch was not offered |
 
 ### Keeping only some tools of a server (`--mcp-tools`)
 
@@ -446,6 +478,8 @@ local-ai-launcher/
   launcher/tool_filter.py     --mcp-tools / "mcp_tools": parsing and wrapping a server's command
   launcher/mcp_filter.py      stdio proxy that keeps only some tools of an MCP server
   launcher/compat_shim.py     127.0.0.1 compatibility shim (system/developer messages)
+  launcher/web_search.py      claude-local's web_search settings and MCP server entry
+  launcher/web_search_mcp.py  stdio MCP server: web search through headless Claude Code
   launcher/codex.py           codex-local
   launcher/doctor.py          local-ai-launcher doctor
   config/config.example.json  template; config.json is your copy (git-ignored)

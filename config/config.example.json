@@ -38,7 +38,9 @@
     "mcp": "ask",
     "disable_experimental_betas": true,
     "disable_nonessential_traffic": true,
-    "extra_env": {}
+    "extra_env": {},
+    "web_search": {"enabled": true, "model": "haiku", "timeout_seconds": 120},
+    "permission_mode": "acceptEdits"
   },
   "codex": {
     "compat_shim": true,

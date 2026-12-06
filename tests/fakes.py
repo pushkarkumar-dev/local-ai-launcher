@@ -335,6 +335,10 @@ def write_config(dirpath: str, endpoints: List[Dict], **extra) -> str:
     path = os.path.join(dirpath, "config.json")
     cfg = {"timeout_seconds": 1, "endpoints": endpoints}
     cfg.update(extra)
+    # web_search adds an MCP server to every claude-local session; tests about
+    # MCP choices leave it out unless they ask for it.
+    cfg["claude"] = dict(cfg.get("claude") or {})
+    cfg["claude"].setdefault("web_search", False)
     with open(path, "w") as f:
         json.dump(cfg, f)
     return path

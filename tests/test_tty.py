@@ -117,7 +117,7 @@ class MenuTests(unittest.TestCase):
             self.assertIn("[FASTER]", out)
             with open(self.out) as f:
                 argv = json.load(f)["argv"]
-            self.assertEqual(argv[-2:], ["--strict-mcp-config", "--resume"])
+            self.assertEqual(argv[-4:], ["--strict-mcp-config", "--permission-mode", "acceptEdits", "--resume"])
 
     def test_j_k_and_wraparound(self):
         with FakeLMStudio() as srv:

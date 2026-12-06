@@ -32,6 +32,7 @@ class LaunchOptions:
     no_mcp: bool = False
     with_mcp: bool = False
     no_shim: bool = False
+    no_web_search: bool = False         # claude-local only
     mcp_servers: Optional[str] = None   # --mcp-servers a,b (claude-local only)
     mcp_tools: List[str] = field(default_factory=list)  # --mcp-tools SERVER:T,T (repeatable)
     passthrough: List[str] = field(default_factory=list)
@@ -85,6 +86,8 @@ def split_args(argv: List[str], model_short_flag: bool = False,
             opts.with_mcp = True
         elif a == "--no-shim" and a in extra_flags:
             opts.no_shim = True
+        elif a == "--no-web-search" and a in extra_flags:
+            opts.no_web_search = True
         elif a in ("--help", "-h") and not opts.passthrough:
             opts.help = True
         else:

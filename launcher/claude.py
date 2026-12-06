@@ -33,6 +33,7 @@ from .tool_filter import Filters, cli_filters, is_stdio, merged, summary, wrap_s
 from .selection import (LaunchOptions, Target, confirm_launch, resolve_target,
                         route_check_model, show_summary, split_args, wants_info_only)
 from .terminal_ui import MenuItem, TerminalUI
+from .web_search import WebSearch, web_search_settings
 
 PROTOCOL = "Anthropic Messages API (/v1/messages)"
 TESTED_VERSION = (2, 1, 317)
@@ -91,6 +92,7 @@ Launcher options:
                     those. "mcp_tools" in config/config.json does the same for
                     every session that loads the server.
   --no-shim         talk to the server directly, without the compatibility shim
+  --no-web-search   don't add the web_search tool (see "Web search" below)
   --yes             skip the final confirmation (and the MCP question: MCP stays on)
   --dry-run         show what would be launched, then exit
   -h, --help        this help (use `claude-local -- --help` for Claude's help)
@@ -99,6 +101,20 @@ Without one of those, claude-local asks after the model menu: all MCP servers,
 no MCP servers (faster), or choose servers from a checklist (Space ticks one;
 your last pick is remembered). Set "mcp" under "claude" in config/config.json
 to "on", "off" or "pick" (straight to the checklist) to skip the question.
+
+Web search: Claude Code's built-in WebSearch runs on Anthropic's servers, so a
+local model gets nothing back from it. claude-local hides it and adds a
+web_search tool (an MCP server, loaded even with --no-mcp) that runs a short
+headless `claude -p` search with your own Claude Code login (subscription, no
+API key; Haiku by default, about 10 s per search). WebFetch is unchanged.
+Settings: "web_search" under "claude" in config/config.json, e.g.
+{"enabled": true, "model": "haiku", "timeout_seconds": 120}.
+
+Permission mode: claude-local starts Claude Code in acceptEdits, not auto.
+Auto mode's safety check runs on the local model (25-80 s per tool call, and
+a failed check blocks the call). Pass --permission-mode yourself, or set
+"permission_mode" under "claude" (a mode, or "keep" for Claude Code's own
+default).
 
 Every other argument goes to `claude` unchanged, for example:
   claude-local --resume
@@ -116,6 +132,39 @@ Nothing is written to ~/.claude; `claude` keeps working exactly as before.
 """
 
 SHIM_PLACEHOLDER = "http://127.0.0.1:<port>"
+
+PERMISSION_MODES = ("acceptEdits", "auto", "bypassPermissions", "manual", "dontAsk", "plan")
+DEFAULT_PERMISSION_MODE = "acceptEdits"
+AUTO_MODE_WARNING = ("Auto mode checks most tool calls with a safety model, and in claude-local "
+                     "that model is your local one: 25-80 s per check, and a failed check blocks "
+                     "the call. Accept edits (the claude-local default) is much faster.")
+
+
+def permission_mode(settings: Settings, passthrough: List[str]) -> Tuple[Optional[str], str]:
+    """(mode to pass with --permission-mode or None, summary row).
+
+    Claude Code 2.1.33x starts in auto mode by default, and auto mode's safety
+    check goes to the local model like every other request (2026-12-06: three
+    checks took 2.5 min, then failed and blocked a web_search call). So
+    claude-local starts in acceptEdits unless the user picks a mode."""
+    for i, a in enumerate(passthrough):
+        if a == "--dangerously-skip-permissions":
+            return None, "bypass (your --dangerously-skip-permissions)"
+        if a == "--permission-mode" or a.startswith("--permission-mode="):
+            mode = a.split("=", 1)[1] if "=" in a else (passthrough[i + 1] if i + 1 < len(passthrough) else "")
+            if mode == "auto":
+                print_warning(AUTO_MODE_WARNING)
+            return None, f"{mode} (your --permission-mode)"
+    raw = settings.claude.get("permission_mode", DEFAULT_PERMISSION_MODE)
+    if raw in (None, "", "keep"):
+        return None, "Claude Code's default (\"permission_mode\": \"keep\" in the config)"
+    if raw not in PERMISSION_MODES:
+        raise LauncherError(f"claude.permission_mode must be one of {', '.join(PERMISSION_MODES)} "
+                            f"or \"keep\", not \"{raw}\".")
+    if raw == "auto":
+        print_warning(AUTO_MODE_WARNING)
+    note = "file edits without asking; commands outside your allow list ask" if raw == "acceptEdits" else ""
+    return raw, f"{raw}" + (f": {note}" if note else "") + ("" if raw != DEFAULT_PERMISSION_MODE else "  [claude-local default; Shift+Tab changes it]")
 
 
 def use_shim(settings: Settings, opts: LaunchOptions) -> bool:
@@ -287,10 +336,13 @@ def apply_tool_filters(mcp: McpChoice, filters: Filters,
 def build_launch(target: Target, settings: Settings, claude_path: str,
                  passthrough: List[str], base_env: Dict[str, str],
                  base_url: Optional[str] = None, strict_mcp: bool = False,
-                 mcp_config: Optional[str] = None) -> Tuple[List[str], Dict[str, str], List[Tuple[str, str]]]:
+                 mcp_config: Optional[str] = None, allow_tools: Tuple[str, ...] = (),
+                 perm_mode: Optional[str] = None
+                 ) -> Tuple[List[str], Dict[str, str], List[Tuple[str, str]]]:
     """Return (argv, child_env, env lines for display). Display lines never
     contain a real token. base_url replaces the server URL (used for the shim).
-    strict_mcp adds --strict-mcp-config; mcp_config adds --mcp-config FILE."""
+    strict_mcp adds --strict-mcp-config; mcp_config adds --mcp-config FILE;
+    allow_tools are pre-approved (the launcher's own web_search)."""
     model = target.model
     opts = settings.claude
     upstream = target.provider.anthropic_base_url(target.endpoint)
@@ -319,7 +371,16 @@ def build_launch(target: Target, settings: Settings, claude_path: str,
     env.update(routing)
     env["ANTHROPIC_AUTH_TOKEN"] = token or target.provider.placeholder_token
 
-    flag_settings = json.dumps({"env": routing}, separators=(",", ":"))
+    # The built-in WebSearch is a server tool of Anthropic's API: a local model
+    # gets an empty result from it, so it is hidden (web_search replaces it).
+    permissions: Dict[str, List[str]] = {"deny": ["WebSearch"]}
+    if allow_tools:
+        # Pre-approved, so no prompt and no auto-mode check: that check runs on
+        # the local model too, and took 2.5 min, then failed and blocked
+        # web_search (2026-12-06).
+        permissions["allow"] = list(allow_tools)
+    flag_settings = json.dumps({"env": routing, "permissions": permissions},
+                               separators=(",", ":"))
     argv = [claude_path, "--model", model.id]
     if "--settings" in passthrough or any(a.startswith("--settings=") for a in passthrough):
         print_warning("You passed --settings yourself, so claude-local does not add its own. "
@@ -331,6 +392,8 @@ def build_launch(target: Target, settings: Settings, claude_path: str,
         argv.append("--strict-mcp-config")
     if mcp_config:
         argv += ["--mcp-config", mcp_config]
+    if perm_mode:
+        argv += ["--permission-mode", perm_mode]
     argv += passthrough
 
     removed = [k for k in REMOVED_ENV if k in base_env]
@@ -395,7 +458,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     try:
         opts = split_args(argv, extra_flags=("--mcp", "--no-mcp", "--mcp-servers",
-                                                   "--mcp-tools", "--no-shim"))
+                                                   "--mcp-tools", "--no-shim", "--no-web-search"))
         if opts.help:
             sys.stdout.write(HELP)
             return 0
@@ -431,15 +494,22 @@ def main(argv: Optional[List[str]] = None) -> int:
         mcp = choose_mcp(settings, opts, ui)
         cli = cli_filters(opts.mcp_tools)
         session_servers, used = apply_tool_filters(mcp, merged(settings.mcp_tools, cli), cli)
+        search = web_search_settings(settings.claude, opts.no_web_search, claude_path)
+        if search.enabled and mcp.source == "your --mcp-config":
+            search = WebSearch(False, reason="off: you passed your own --mcp-config")
+        if search.enabled:
+            session_servers = session_servers + [search.server()]
+        perm, perm_row = permission_mode(settings, opts.passthrough)
         # execve keeps this process id, so the session file is named after it.
         mcp_file = str(session_config_path(os.getpid())) if session_servers else None
         cmd, env, env_lines = build_launch(
             target, settings, claude_path, opts.passthrough, dict(os.environ),
             base_url=SHIM_PLACEHOLDER if shim else None, strict_mcp=mcp.strict,
-            mcp_config=mcp_file)
+            mcp_config=mcp_file, allow_tools=search.allowed_tools(), perm_mode=perm)
         ver = version_text.split(" (")[0] if version_text else ""
         total = len(find_servers()) if mcp.mode == "pick" else 0
-        rows = [("MCP", mcp.summary_row(total))]
+        rows = [("MCP", mcp.summary_row(total)), ("Search", search.summary_row()),
+                ("Mode", perm_row)]
         if used:
             rows.append(("MCP tools", "only " + summary(used)))
         show_summary(ui, "Claude Code", ver, target, PROTOCOL, display_command(cmd), env_lines,
@@ -468,7 +538,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             port = start_compat_shim(target.provider.anthropic_base_url(target.endpoint))
             cmd, env, _ = build_launch(target, settings, claude_path, opts.passthrough,
                                        dict(os.environ), base_url=f"http://127.0.0.1:{port}",
-                                       strict_mcp=mcp.strict, mcp_config=mcp_file)
+                                       strict_mcp=mcp.strict, mcp_config=mcp_file,
+                                       allow_tools=search.allowed_tools(), perm_mode=perm)
         ui.line(ui.style.green("Launching Claude Code…"))
         ui.line()
         sys.stdout.flush()

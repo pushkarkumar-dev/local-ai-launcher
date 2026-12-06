@@ -404,7 +404,7 @@ class EndToEnd(AgentHarness):
             argv = self.agent_record()["argv"]
             i = argv.index("--mcp-config")
             self.assertEqual(argv[i - 1], "--strict-mcp-config")
-            self.assertEqual(argv[i + 2:], ["--continue"])
+            self.assertEqual(argv[i + 2:], ["--permission-mode", "acceptEdits", "--continue"])
             with open(argv[i + 1]) as f:
                 self.assertEqual(list(json.load(f)["mcpServers"]), ["gamma", "alpha"])
             self.assertEqual(os.stat(argv[i + 1]).st_mode & 0o777, 0o600)
@@ -433,7 +433,7 @@ class EndToEnd(AgentHarness):
             rec = self.agent_record()
             self.assertEqual(rec["env"]["ANTHROPIC_BASE_URL"], srv.url)
             self.assertEqual(json.loads(rec["argv"][3])["env"]["ANTHROPIC_BASE_URL"], srv.url)
-            self.assertEqual(rec["argv"][4:], ["--strict-mcp-config", "--continue"])
+            self.assertEqual(rec["argv"][4:], ["--strict-mcp-config", "--permission-mode", "acceptEdits", "--continue"])
 
     def test_mcp_defaults_without_terminal_and_flag_conflict(self):
         with FakeLMStudio() as srv:
@@ -747,7 +747,7 @@ class VLLMEndToEnd(AgentHarness):
             rec = self.agent_record()
             argv, env = rec["argv"], rec["env"]
             self.assertEqual(argv[:2], ["--model", VLLM_MODEL])
-            self.assertEqual(argv[4:], ["-p", "hi"])
+            self.assertEqual(argv[4:], ["--permission-mode", "acceptEdits", "-p", "hi"])
             self.assertRegex(env["ANTHROPIC_BASE_URL"], r"^http://127\.0\.0\.1:\d+$")
             self.assertEqual(env["ANTHROPIC_AUTH_TOKEN"], "vllm")
             self.assertEqual(env["ANTHROPIC_DEFAULT_OPUS_MODEL"], VLLM_MODEL)
