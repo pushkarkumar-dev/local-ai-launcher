@@ -199,6 +199,9 @@ class LMStudioProvider(Provider):
                                hint="LM Studio 0.4 or newer is required.")
         models, downloaded = parse_lmstudio_models(data, devices)
         detail = f"{len(models)} model{'s' if len(models) != 1 else ''} loaded"
+        where = sorted({m.device.replace(" (via LM Link)", "") for m in models if m.device})
+        if where:
+            detail += " · on " + ", ".join(where)
         return ProbeResult(endpoint, RUNNING, detail, models=models, downloaded=downloaded)
 
 

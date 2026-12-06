@@ -212,6 +212,18 @@ class ParseTests(unittest.TestCase):
         self.assertTrue(models[1].reasoning)
         self.assertEqual(models[2].context_length, 16384)
 
+    def test_lm_link_device_in_server_summary(self):
+        from unittest import mock
+        from launcher.config import Endpoint
+        from launcher.providers import LMStudioProvider
+        devices = {"qwen/qwen3-coder-30b": "spark-ffd6 (via LM Link)",
+                   "openai/gpt-oss-20b": "this Mac", "openai/gpt-oss-20b:2": "this Mac"}
+        with FakeLMStudio() as srv, \
+                mock.patch("launcher.providers.lm_link_devices", return_value=devices):
+            r = LMStudioProvider().probe(Endpoint("lmstudio", "t", srv.url, "X"), 3)
+        self.assertEqual(r.detail, "3 models loaded · on spark-ffd6, this Mac")
+        self.assertEqual(r.models[0].device, "spark-ffd6 (via LM Link)")
+
     def test_empty(self):
         models, downloaded = parse_lmstudio_models(EMPTY_PAYLOAD)
         self.assertEqual(models, [])

@@ -207,7 +207,7 @@ Servers are listed in `config/config.json` (created by `install.sh`; git-ignored
 
 ### LM Studio and LM Link
 
-With **LM Link**, your local LM Studio (`localhost:1234`) can be linked to other machines running LM Studio. Models loaded on a linked device appear in `loaded_instances` of the local API, and LM Studio routes requests to them. When the endpoint is the local LM Studio, the menu shows the device using the read-only `lms ps --json` and `lms link status --json`. Over plain LAN the device is unknown, so it isn't shown.
+With **LM Link**, your local LM Studio (`localhost:1234`) can be linked to other machines running LM Studio. Models loaded on a linked device appear in `loaded_instances` of the local API, and LM Studio routes requests to them. When the endpoint is the local LM Studio, the server list ("1 model loaded · on gpu-box") and the model menu show the device using the read-only `lms ps --json` and `lms link status --json`. Since every linked device's models already appear there, you don't need a second LM Studio entry for a linked machine: it would list the same models twice. Over plain LAN the device is unknown, so it isn't shown.
 
 ### vLLM
 
