@@ -422,10 +422,15 @@ Claude Code 2.1.33x starts in **auto** mode by default. Auto mode asks a safety 
 
 Claude Code's built-in **WebSearch** is a server tool: Anthropic's API runs the search. A local model can't, so the tool comes back empty, with no error, and the model concludes there is nothing on the web. **WebFetch** is different: Claude Code downloads the page itself and the local model reads it, so it works as is.
 
-So claude-local hides the built-in WebSearch (`"permissions": {"deny": ["WebSearch"]}` in its `--settings`) and adds a **`web_search` tool**: `launcher/web_search_mcp.py`, a small stdio MCP server loaded in every session, also with `--no-mcp` (it adds a few hundred prompt tokens). It searches with one of two backends:
+So claude-local hides the built-in WebSearch (`"permissions": {"deny": ["WebSearch"]}` in its `--settings`) and adds a **`web_search` tool**: `launcher/web_search_mcp.py`, a small stdio MCP server loaded in every session, also with `--no-mcp` (it adds a few hundred prompt tokens). Each search tries three backends in turn, until one gives results:
 
-- **Tavily**, when `$TAVILY_API_KEY` is set: one request to Tavily's search API (`https://api.tavily.com/search`), 1 credit a search (`"tavily_depth": "advanced"`: 2). It returns up to 10 results, each with title, URL and up to 500 characters of the page's text, so the local model often needs no WebFetch at all. The key stays in your environment: the session's MCP file only names the variable, and the server inherits it.
-- **Headless Claude Code** otherwise, and as the fallback when a Tavily search fails (credits used up, key rejected, network); the result then says that Tavily failed and why.
+1. **Exa**: one request to Exa's hosted MCP endpoint (`https://mcp.exa.ai/mcp`, its `web_search_exa` tool). **Free without a key**, within Exa's rate limit (Exa doesn't publish the number; when it's reached, the next backend answers). With `$EXA_API_KEY` set, it uses your Exa account instead. Each result is the title, the URL and up to 1,500 characters of the page's highlights, so the answer is often in the result and the local model needs no WebFetch. Exa has no site filter, so `allowed_domains` is applied to its results here.
+2. **Tavily**, when `$TAVILY_API_KEY` is set (skipped otherwise): one request to Tavily's search API (`https://api.tavily.com/search`), 1 credit a search (`"tavily_depth": "advanced"`: 2). Title, URL and up to 500 characters of page text per result.
+3. **Headless Claude Code** (below): title, URL and one line per result.
+
+When a later backend answers, its result starts with a note on why the earlier ones failed (rate limit, credits used up, key rejected, network). Keys stay in your environment: the session's MCP file only names the variables, and the server inherits them.
+
+Exa first because, in a comparison on 2026-12-07 (three searches: the latest vLLM release, Claude Code's `acceptEdits`, LM Studio's load API), Exa returned the official page every time (GitHub releases with v0.34.0, Anthropic's docs, LM Studio's docs) in 0.3–0.5 s; Tavily (1.3–1.6 s) leaned on aggregator and SEO sites that disagreed on the vLLM version; the Claude search (10–21 s) found official docs for two but an outdated vLLM version.
 
 The headless Claude Code search runs
 
@@ -433,18 +438,20 @@ The headless Claude Code search runs
 claude -p "<search task>" --model haiku --tools WebSearch --strict-mcp-config --setting-sources "" …
 ```
 
-with **your own Claude Code login** (your subscription; no API key, no separate bill; it counts towards your plan's usage), in an empty temporary folder, with no MCP servers or settings files, and with every `ANTHROPIC_*` / `CLAUDE_CODE_*` variable removed so it can't follow the local session's routing. Claude Haiku returns up to 10 results (title, URL, one line each); the local model then reads the pages it wants with WebFetch. Searches in parallel run in parallel.
+with **your own Claude Code login** (your subscription; no API key, no separate bill; it counts towards your plan's usage), in an empty temporary folder, with no MCP servers or settings files, and with every `ANTHROPIC_*` / `CLAUDE_CODE_*` variable removed so it can't follow the local session's routing. Searches in parallel run in parallel.
 
-- **Config**, under `"claude"`: `"web_search": {"enabled": true, "backend": "auto", "model": "haiku", "timeout_seconds": 120, "tavily_key_env": "TAVILY_API_KEY", "tavily_depth": "basic"}`, or `"web_search": false`. `"backend"`: `"auto"` (Tavily when the key is set, Claude Code otherwise and as fallback), `"tavily"` (Tavily only; the launch stops if the key is not set) or `"claude"`. `"tavily_key_env"` names the variable that holds the key; the key itself never goes in the config. `--no-web-search` turns it off for one session. The built-in WebSearch stays hidden either way. The summary before launch shows which backend the session uses.
+- **Config**, under `"claude"`: `"web_search": {"enabled": true, "order": ["exa", "tavily", "claude"], "model": "haiku", "timeout_seconds": 120, "exa_key_env": "EXA_API_KEY", "tavily_key_env": "TAVILY_API_KEY", "tavily_depth": "basic"}`, or `"web_search": false`. `"order"` lists the backends to try, each once, in any order (`["claude"]` for the Claude search only). Tavily is skipped when its key is not set, and the launch stops if nothing else is left. `"exa_key_env"` / `"tavily_key_env"` name the variables that hold the keys; keys never go in the config. `"timeout_seconds"` is for the Claude search; Exa and Tavily get at most 30 s each. `--no-web-search` turns it off for one session. The built-in WebSearch stays hidden either way. The summary before launch shows the order the session uses.
 - **Pre-approved** (`"permissions": {"allow": ["mcp__web-search__web_search"]}`), so it never waits for a prompt or an auto-mode check.
 - **Not with your own `--mcp-config`**: then claude-local adds nothing to it.
 - **Not signed in** (`claude` was never logged in to claude.ai): each search returns an error that says to run `claude` and `/login`. `--bare` can't be used for the search, because it never reads the subscription login.
-- **Privacy:** the search queries go to Tavily or Anthropic; your code, prompts and the local model's answers don't.
+- **Privacy:** the search queries go to Exa, and to Tavily or Anthropic when a later backend answers; your code, prompts and the local model's answers don't.
 
 | Test (2026-12-05, Claude Code 2.1.337) | Result |
 |---|---|
 | Headless search alone (`claude -p … --model haiku --tools WebSearch`) | 5 real results with URLs in 10–12 s; Claude Code values it at about 1.3 US cents of plan usage |
 | `claude-local --no-mcp -p` on Basalt, Qwen4 35B A3B: "latest vLLM release, 2 headline changes, read the release page" | `web_search` → `WebFetch` on the GitHub releases page → a correct answer with sources, 30 s, 3 turns; the built-in WebSearch was not offered |
+| 2026-12-07, real Exa, Tavily and Claude: the chain alone, then with Exa unreachable, then with a wrong Tavily key | Exa 0.3–0.5 s; with Exa unreachable Tavily answered (0.3 s), with a wrong Tavily key Claude answered (19 s), each with the note |
+| 2026-12-07, `claude-local --no-mcp -p` on LM Studio (Qwen4 35B A3B Uncensored on the Spark): "latest vLLM release and date" | one `web_search` (answered by Exa) → v0.34.0, 16 Nov 2026, with the GitHub source; 31 s, 2 turns, no WebFetch needed |
 
 ### Keeping only some tools of a server (`--mcp-tools`)
 
@@ -484,7 +491,7 @@ local-ai-launcher/
   launcher/mcp_filter.py      stdio proxy that keeps only some tools of an MCP server
   launcher/compat_shim.py     127.0.0.1 compatibility shim (system/developer messages)
   launcher/web_search.py      claude-local's web_search settings and MCP server entry
-  launcher/web_search_mcp.py  stdio MCP server: web search through Tavily or headless Claude Code
+  launcher/web_search_mcp.py  stdio MCP server: web search through Exa, Tavily or headless Claude Code
   launcher/codex.py           codex-local
   launcher/doctor.py          local-ai-launcher doctor
   config/config.example.json  template; config.json is your copy (git-ignored)

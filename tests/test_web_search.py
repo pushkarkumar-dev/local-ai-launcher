@@ -100,6 +100,54 @@ class FakeTavily:
         self.httpd.server_close()
 
 
+EXA_TEXT = "\n---\n".join(
+    f"Title: Exa page {i}\nURL: https://{host}/p{i}\nPublished: N/A\nAuthor: N/A\n"
+    f"Highlights:\n" + "fact " * 600
+    for i, host in enumerate(["docs.python.org", "blog.example", "www.python.org", "x.example"]))
+
+
+class FakeExa:
+    """A local stand-in for Exa's hosted MCP endpoint: answers tools/call as
+    an SSE event, like the real one. `status` 429 is the free rate limit."""
+
+    def __init__(self, status=200, text=EXA_TEXT):
+        self.status = status
+        self.requests = []
+        fake = self
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                fake.requests.append({"path": self.path, "body": body,
+                                      "ua": self.headers.get("User-Agent")})
+                if fake.status != 200:
+                    self.send_response(fake.status)
+                    self.end_headers()
+                    return
+                msg = {"jsonrpc": "2.0", "id": body["id"],
+                       "result": {"content": [{"type": "text", "text": text}]}}
+                data = ("event: message\ndata: " + json.dumps(msg) + "\n\n").encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}/mcp"
+
+    def __enter__(self):
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        return self
+
+    def __exit__(self, *a):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
 class McpServerTests(unittest.TestCase):
     def setUp(self):
         self.td = tempfile.TemporaryDirectory()
@@ -111,7 +159,8 @@ class McpServerTests(unittest.TestCase):
 
     def converse(self, messages, mode="ok", timeout="30", **extra):
         env = {k: v for k, v in os.environ.items() if not k.startswith(("LAL_", "TAVILY_"))}
-        env.update(LAL_WEB_SEARCH_CLAUDE=self.claude, LAL_WEB_SEARCH_MODEL="haiku",
+        env.update(LAL_WEB_SEARCH_ORDER="claude", LAL_WEB_SEARCH_CLAUDE=self.claude,
+                   LAL_WEB_SEARCH_MODEL="haiku",
                    LAL_WEB_SEARCH_TIMEOUT=timeout, FAKE_SEARCH_MODE=mode, FAKE_SEARCH_LOG=self.log,
                    # what a claude-local session puts in its MCP servers' environment
                    ANTHROPIC_BASE_URL="http://127.0.0.1:9", ANTHROPIC_AUTH_TOKEN="vllm",
@@ -206,13 +255,11 @@ class McpServerTests(unittest.TestCase):
         self.assertTrue(all(not x["result"]["isError"] for x in r.values()))
         self.assertLess(time.time() - t0, 3.5)  # 4 searches of 1 s each, not one after another
 
-    def tavily_env(self, tav, fallback=False, key="tvly-test-key"):
-        env = dict(LAL_WEB_SEARCH_BACKEND="tavily", LAL_WEB_SEARCH_TAVILY_URL=tav.url,
+    def tavily_env(self, tav, order="tavily", key="tvly-test-key"):
+        env = dict(LAL_WEB_SEARCH_ORDER=order, LAL_WEB_SEARCH_TAVILY_URL=tav.url,
                    LAL_WEB_SEARCH_TAVILY_KEY_ENV="MY_TAVILY", LAL_WEB_SEARCH_TAVILY_DEPTH="basic")
         if key:
             env["MY_TAVILY"] = key
-        if fallback:
-            env["LAL_WEB_SEARCH_FALLBACK"] = "claude"
         return env
 
     def test_tavily_search(self):
@@ -241,10 +288,11 @@ class McpServerTests(unittest.TestCase):
             self.assertTrue(res["isError"])
             self.assertIn("credits are used up", res["content"][0]["text"])
             self.assertEqual(self.calls(), [])
-            r = self.converse([self.call(1, {"query": "x"})], **self.tavily_env(tav, fallback=True))
+            r = self.converse([self.call(1, {"query": "x"})],
+                              **self.tavily_env(tav, order="tavily,claude"))
         res = r[1]["result"]
         self.assertFalse(res["isError"])
-        self.assertIn("Tavily failed", res["content"][0]["text"])
+        self.assertIn("(From Claude's web search; Tavily search failed", res["content"][0]["text"])
         self.assertIn("https://example.com/", res["content"][0]["text"])
         (c,) = self.calls()
         self.assertEqual(c["env"], [])  # no LAL_* (or Tavily) variables reach claude
@@ -252,6 +300,71 @@ class McpServerTests(unittest.TestCase):
             r = self.converse([self.call(1, {"query": "x"})], **self.tavily_env(tav, key=""))
         self.assertIn("$MY_TAVILY is not set", r[1]["result"]["content"][0]["text"])
         self.assertEqual(tav.requests, [])
+
+    def test_exa_search(self):
+        with FakeExa() as exa:
+            r = self.converse([self.call(1, {"query": "python docs", "max_results": 3})],
+                              LAL_WEB_SEARCH_ORDER="exa,claude", LAL_WEB_SEARCH_EXA_URL=exa.url)
+        res = r[1]["result"]
+        self.assertFalse(res["isError"])
+        text = res["content"][0]["text"]
+        self.assertTrue(text.startswith("1. Title: Exa page 0\nURL: https://docs.python.org/p0"))
+        self.assertIn("3. Title: Exa page 2", text)
+        self.assertNotIn("Exa page 3", text)
+        self.assertNotIn("N/A", text)
+        self.assertIn(" …", text)  # long highlights are cut
+        self.assertLess(len(text), 3 * 1600)
+        (req,) = exa.requests
+        args = req["body"]["params"]["arguments"]
+        self.assertEqual(req["body"]["params"]["name"], "web_search_exa")
+        self.assertEqual((args["query"], args["numResults"]), ("python docs", 3))
+        self.assertIn("python docs", args["objective"])
+        self.assertEqual(req["path"], "/mcp")  # no key: the free endpoint
+        self.assertNotIn("Python-urllib", req["ua"])  # the real Exa answers 403 to it
+        self.assertEqual(self.calls(), [])
+
+    def test_exa_sites_and_key(self):
+        with FakeExa() as exa:
+            r = self.converse([self.call(1, {"query": "q", "max_results": 2,
+                                             "allowed_domains": ["python.org"]})],
+                              LAL_WEB_SEARCH_ORDER="exa", LAL_WEB_SEARCH_EXA_URL=exa.url,
+                              LAL_WEB_SEARCH_EXA_KEY_ENV="MY_EXA", MY_EXA="exa key/1")
+        text = r[1]["result"]["content"][0]["text"]
+        # only python.org and its subdomains, and more asked for to fill the list
+        self.assertIn("docs.python.org", text)
+        self.assertIn("www.python.org", text)
+        self.assertNotIn("blog.example", text)
+        (req,) = exa.requests
+        self.assertEqual(req["body"]["params"]["arguments"]["numResults"], 4)
+        self.assertIn("python.org", req["body"]["params"]["arguments"]["objective"])
+        self.assertEqual(req["path"], "/mcp?exaApiKey=exa%20key%2F1")
+
+    def test_chain_exa_then_tavily_then_claude(self):
+        with FakeExa(status=429) as exa, FakeTavily() as tav:
+            env = dict(self.tavily_env(tav, order="exa,tavily,claude"),
+                       LAL_WEB_SEARCH_EXA_URL=exa.url)
+            r = self.converse([self.call(1, {"query": "q"})], **env)
+            text = r[1]["result"]["content"][0]["text"]
+            self.assertTrue(text.startswith("(From Tavily; Exa search failed: Exa's free rate "
+                                            "limit is reached"))
+            self.assertIn("https://site0.example/", text)
+            self.assertEqual(self.calls(), [])
+        with FakeExa(text="") as exa, FakeTavily(status=432) as tav:
+            env = dict(self.tavily_env(tav, order="exa,tavily,claude"),
+                       LAL_WEB_SEARCH_EXA_URL=exa.url)
+            r = self.converse([self.call(1, {"query": "q"})], **env)
+            text = r[1]["result"]["content"][0]["text"]
+            self.assertIn("(From Claude's web search; Exa found no results. Tavily search failed: "
+                          "the plan's credits are used up", text)
+            self.assertIn("https://example.com/", text)
+            self.assertEqual(len(self.calls()), 1)
+        with FakeExa(status=500) as exa:
+            r = self.converse([self.call(1, {"query": "q"})], mode="error",
+                              LAL_WEB_SEARCH_ORDER="exa,claude", LAL_WEB_SEARCH_EXA_URL=exa.url)
+        res = r[1]["result"]
+        self.assertTrue(res["isError"])
+        self.assertIn("Every search backend failed. Exa search failed: HTTP 500.",
+                      res["content"][0]["text"])
 
 
 class LauncherTests(AgentHarness):
@@ -303,39 +416,48 @@ class LauncherTests(AgentHarness):
             self.assertEqual(settings["permissions"]["deny"], ["WebSearch"])
             self.assertNotIn("allow", settings["permissions"])
 
-    def test_tavily_backend(self):
+    def test_backend_order(self):
         key = "tvly-secret-value-123"
-        # auto + key set: Tavily, with Claude Code as the fallback; the key stays out of the file
-        r, argv = self.run_claude(["--no-mcp"], env={"TAVILY_API_KEY": key},
+        # default: Exa (free) → Tavily → Claude; keys stay out of the session file
+        r, argv = self.run_claude(["--no-mcp"], env={"TAVILY_API_KEY": key, "EXA_API_KEY": "exa-k-9"},
                                   claude={"web_search": True})
         env = self.session_servers(argv)["web-search"]["env"]
-        self.assertEqual(env["LAL_WEB_SEARCH_BACKEND"], "tavily")
+        self.assertEqual(env["LAL_WEB_SEARCH_ORDER"], "exa,tavily,claude")
+        self.assertEqual(env["LAL_WEB_SEARCH_EXA_KEY_ENV"], "EXA_API_KEY")
         self.assertEqual(env["LAL_WEB_SEARCH_TAVILY_KEY_ENV"], "TAVILY_API_KEY")
-        self.assertEqual(env["LAL_WEB_SEARCH_FALLBACK"], "claude")
-        self.assertNotIn(key, json.dumps(argv) + r.stdout + r.stderr)
-        self.assertIn("Tavily (basic, 1 credit a search", r.stderr)
-        # auto without a key: Claude Code
+        shown = json.dumps(argv) + r.stdout + r.stderr
+        self.assertNotIn(key, shown)
+        self.assertNotIn("exa-k-9", shown)
+        self.assertIn("Exa (key from $EXA_API_KEY) → Tavily (basic, 1 credit) → headless Claude "
+                      "Code (haiku)", r.stderr)
+        # no Tavily key: Tavily is skipped, and the summary says so
         r, argv = self.run_claude(["--no-mcp"], claude={"web_search": True})
         env = self.session_servers(argv)["web-search"]["env"]
-        self.assertEqual(env["LAL_WEB_SEARCH_BACKEND"], "claude")
-        self.assertNotIn("LAL_WEB_SEARCH_FALLBACK", env)
-        # tavily only, another variable, advanced
+        self.assertEqual(env["LAL_WEB_SEARCH_ORDER"], "exa,claude")
+        self.assertNotIn("LAL_WEB_SEARCH_TAVILY_KEY_ENV", env)
+        self.assertIn("Exa (free, no key) → headless Claude Code (haiku) (skipped: Tavily, "
+                      "$TAVILY_API_KEY not set)", r.stderr)
+        # your own order, another variable, advanced
         r, argv = self.run_claude(["--no-mcp"], env={"MY_TAV": key}, claude={"web_search": {
-            "backend": "tavily", "tavily_key_env": "MY_TAV", "tavily_depth": "advanced"}})
+            "order": ["tavily", "exa"], "tavily_key_env": "MY_TAV", "tavily_depth": "advanced"}})
         env = self.session_servers(argv)["web-search"]["env"]
+        self.assertEqual(env["LAL_WEB_SEARCH_ORDER"], "tavily,exa")
         self.assertEqual(env["LAL_WEB_SEARCH_TAVILY_KEY_ENV"], "MY_TAV")
         self.assertEqual(env["LAL_WEB_SEARCH_TAVILY_DEPTH"], "advanced")
-        self.assertNotIn("LAL_WEB_SEARCH_FALLBACK", env)
-        # backend "claude" ignores the key
+        # Claude only
         r, argv = self.run_claude(["--no-mcp"], env={"TAVILY_API_KEY": key},
-                                  claude={"web_search": {"backend": "claude"}})
-        self.assertEqual(self.session_servers(argv)["web-search"]["env"]["LAL_WEB_SEARCH_BACKEND"],
-                         "claude")
+                                  claude={"web_search": {"order": ["claude"]}})
+        env = self.session_servers(argv)["web-search"]["env"]
+        self.assertEqual(env["LAL_WEB_SEARCH_ORDER"], "claude")
+        self.assertNotIn("LAL_WEB_SEARCH_EXA_KEY_ENV", env)
 
-    def test_tavily_config_errors(self):
-        for cfg, msg in (({"backend": "tavily"}, "TAVILY_API_KEY is not set"),
-                         ({"backend": "bing"}, "backend must be one of"),
+    def test_web_search_config_errors(self):
+        for cfg, msg in (({"order": ["tavily"]}, "TAVILY_API_KEY is not set"),
+                         ({"order": ["bing"]}, "order must be a list"),
+                         ({"order": ["exa", "exa"]}, "each once"),
+                         ({"order": []}, "order must be a list"),
                          ({"tavily_key_env": "tvly-abc-123"}, "variable NAME"),
+                         ({"exa_key_env": "abc def"}, "exa_key_env"),
                          ({"tavily_depth": "deep"}, "tavily_depth")):
             with FakeLMStudio() as srv:
                 config = write_config(self.tmp, [{"provider": "lmstudio", "url": srv.url}],

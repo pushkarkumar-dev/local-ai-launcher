@@ -1,4 +1,4 @@
-"""web_search MCP server: web search for local models, through Tavily or headless Claude Code.
+"""web_search MCP server: web search for local models, through Exa, Tavily or headless Claude Code.
 
 Why: Claude Code's built-in WebSearch is a server tool that runs on
 Anthropic's API. A local model (LM Studio, vLLM, Basalt…) can't run it, so it
@@ -6,29 +6,28 @@ comes back empty without an error and the model concludes the web has
 nothing. WebFetch is fine: Claude Code fetches the page itself.
 
 How: this stdio MCP server (stdlib only) offers one tool, web_search. Each
-call runs
+call tries the backends in LAL_WEB_SEARCH_ORDER (default exa,tavily,claude)
+until one gives results; a result from a later backend says why the earlier
+ones failed.
 
-    claude -p "<search task>" --model haiku --tools WebSearch …
+- exa: one request to Exa's hosted MCP endpoint (https://mcp.exa.ai/mcp,
+  tool web_search_exa). Free without a key, within Exa's rate limit; with
+  the key in the variable LAL_WEB_SEARCH_EXA_KEY_ENV names (default
+  EXA_API_KEY), on that account. Returns highlights of each page.
+- tavily: one request to Tavily's search API (https://api.tavily.com/search,
+  1 credit a basic search, 2 an advanced one) with the key from the variable
+  LAL_WEB_SEARCH_TAVILY_KEY_ENV names (default TAVILY_API_KEY).
+- claude: claude -p "<search task>" --model haiku --tools WebSearch … with
+  the user's own Claude Code login (their subscription; no API key), in an
+  empty folder, without MCP servers or settings files, and with every
+  ANTHROPIC_* / CLAUDE_CODE_* variable removed so it can't follow the local
+  session's routing.
 
-with the user's own Claude Code login (their subscription; no API key), in
-an empty folder, without MCP servers or settings files, and with every
-ANTHROPIC_* / CLAUDE_CODE_* variable removed so it can't follow the local
-session's routing. It returns Claude's list of results (title, URL, one
-line each); the local model then reads pages with WebFetch.
-
-Or, with LAL_WEB_SEARCH_BACKEND=tavily, each call is one request to
-Tavily's search API (https://api.tavily.com/search, 1 credit a basic search,
-2 an advanced one) with the key from the variable LAL_WEB_SEARCH_TAVILY_KEY_ENV
-names (default TAVILY_API_KEY). The key itself is never in the server entry:
-the server inherits it from the session's environment. With
-LAL_WEB_SEARCH_FALLBACK=claude, a failed Tavily search (no credits left, key
-rejected, network) runs the headless Claude search instead.
-
-Settings come from the environment the launcher writes into the server
-entry: LAL_WEB_SEARCH_CLAUDE (claude binary), LAL_WEB_SEARCH_MODEL
-(default haiku), LAL_WEB_SEARCH_TIMEOUT (seconds, default 120),
-LAL_WEB_SEARCH_BACKEND (claude or tavily), LAL_WEB_SEARCH_TAVILY_DEPTH
-(basic or advanced), LAL_WEB_SEARCH_FALLBACK.
+Keys are never in the server entry: the server inherits them from the
+session's environment. Other settings: LAL_WEB_SEARCH_CLAUDE (claude
+binary), LAL_WEB_SEARCH_MODEL (default haiku), LAL_WEB_SEARCH_TIMEOUT
+(seconds, default 120; Exa and Tavily get at most 30 each),
+LAL_WEB_SEARCH_TAVILY_DEPTH (basic or advanced).
 
 Messages are newline-delimited JSON-RPC (the MCP stdio transport). Calls run
 in threads, so parallel searches don't wait for each other.
@@ -44,6 +43,7 @@ import sys
 import tempfile
 import threading
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional
 
@@ -55,6 +55,10 @@ DEFAULT_TIMEOUT = 120.0
 MAX_RESULTS = 10
 TAVILY_URL = "https://api.tavily.com/search"
 TAVILY_SNIPPET = 500  # characters of each result's content passed on
+EXA_URL = "https://mcp.exa.ai/mcp"
+EXA_BLOCK = 1500      # characters of each Exa result (title, URL, highlights) passed on
+HTTP_TIMEOUT = 30.0   # at most, for one Exa or Tavily request
+USER_AGENT = "local-ai-launcher-web-search/1.0"  # Exa refuses Python's default (403)
 
 TOOL = {
     "name": TOOL_NAME,
@@ -85,7 +89,7 @@ SYSTEM_PROMPT = (
 # Removed from the search process's environment: the local session's routing
 # (ANTHROPIC_BASE_URL, model names, the placeholder token…) and Claude Code's
 # own markers, so the search uses the user's normal login.
-STRIPPED_PREFIXES = ("ANTHROPIC_", "CLAUDE_CODE_", "LAL_WEB_SEARCH_", "TAVILY_")
+STRIPPED_PREFIXES = ("ANTHROPIC_", "CLAUDE_CODE_", "LAL_WEB_SEARCH_", "TAVILY_", "EXA_")
 STRIPPED_NAMES = ("CLAUDECODE",)
 
 
@@ -119,6 +123,9 @@ def child_env(base: Dict[str, str]) -> Dict[str, str]:
 
 
 class Searcher:
+    """The claude backend: a short headless Claude Code search."""
+    name = "Claude's web search"
+
     def __init__(self, claude: str, model: str, timeout: float):
         self.claude = claude
         self.model = model
@@ -132,12 +139,6 @@ class Searcher:
                 "--strict-mcp-config", "--setting-sources", "",
                 "--no-session-persistence", "--system-prompt", SYSTEM_PROMPT,
                 "--output-format", "json"]
-
-    def search(self, args: Dict[str, Any]) -> Dict[str, Any]:
-        parsed = parse_args(args)
-        if isinstance(parsed, dict):
-            return parsed
-        return self.run(*parsed)
 
     def run(self, query: str, n: int, domains: List[str]) -> Dict[str, Any]:
         try:
@@ -157,33 +158,14 @@ class Searcher:
 
 
 class TavilySearcher:
-    """One POST to Tavily's search API per call. `fallback` (a Searcher) runs
-    when Tavily fails, e.g. when the plan's credits are used up."""
+    """The tavily backend: one POST to Tavily's search API per call."""
+    name = "Tavily"
 
-    def __init__(self, key_env: str, depth: str, timeout: float,
-                 fallback: Optional[Searcher] = None, url: str = TAVILY_URL):
+    def __init__(self, key_env: str, depth: str, timeout: float, url: str = TAVILY_URL):
         self.key_env = key_env
         self.depth = depth
-        self.timeout = timeout
-        self.fallback = fallback
+        self.timeout = min(timeout, HTTP_TIMEOUT)
         self.url = url
-
-    def search(self, args: Dict[str, Any]) -> Dict[str, Any]:
-        parsed = parse_args(args)
-        if isinstance(parsed, dict):
-            return parsed
-        res = self.run(*parsed)
-        if res["isError"] and self.fallback is not None:
-            why = res["content"][0]["text"]
-            alt = self.fallback.run(*parsed)
-            if not alt["isError"]:
-                alt["content"][0]["text"] = (f"(Tavily failed, so this came from Claude's web "
-                                             f"search: {why})\n\n" + alt["content"][0]["text"])
-            else:
-                alt["content"][0]["text"] = why + " Claude's web search also failed: " + \
-                    alt["content"][0]["text"]
-            return alt
-        return res
 
     def run(self, query: str, n: int, domains: List[str]) -> Dict[str, Any]:
         key = os.environ.get(self.key_env, "").strip()
@@ -194,7 +176,8 @@ class TavilySearcher:
             body["include_domains"] = domains
         req = urllib.request.Request(self.url, data=json.dumps(body).encode(), method="POST",
                                      headers={"Content-Type": "application/json",
-                                              "Authorization": f"Bearer {key}"})
+                                              "Authorization": f"Bearer {key}",
+                                              "User-Agent": USER_AGENT})
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as r:
                 data = json.loads(r.read().decode("utf-8", "replace"))
@@ -203,6 +186,119 @@ class TavilySearcher:
         except (urllib.error.URLError, OSError, ValueError) as e:
             return error_result(f"Tavily search failed: {getattr(e, 'reason', e)}")
         return format_tavily(data)
+
+
+class ExaSearcher:
+    """The exa backend: one tools/call of web_search_exa on Exa's hosted MCP
+    endpoint, which answers without a session (checked 2026-12-07, Exa MCP
+    3.7.0). No key: Exa's free rate limit. A key goes in the URL, as Exa
+    documents."""
+    name = "Exa"
+
+    def __init__(self, key_env: str, timeout: float, url: str = EXA_URL):
+        self.key_env = key_env
+        self.timeout = min(timeout, HTTP_TIMEOUT)
+        self.url = url
+
+    def endpoint(self) -> str:
+        key = os.environ.get(self.key_env, "").strip()
+        if not key:
+            return self.url
+        sep = "&" if "?" in self.url else "?"
+        return f"{self.url}{sep}exaApiKey={urllib.parse.quote(key, safe="")}"
+
+    def run(self, query: str, n: int, domains: List[str]) -> Dict[str, Any]:
+        objective = (f"Find pages that answer: {query}. Prefer official documentation, release "
+                     f"pages and primary sources.")
+        if domains:
+            objective += f" Only pages from: {', '.join(domains)}."
+        # Asked for more when filtering by site, since the filter is applied here.
+        body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "web_search_exa", "arguments": {
+                    "query": query, "objective": objective,
+                    "numResults": min(MAX_RESULTS, n * 2) if domains else n}}}
+        req = urllib.request.Request(self.endpoint(), data=json.dumps(body).encode(), method="POST",
+                                     headers={"Content-Type": "application/json",
+                                              "Accept": "application/json, text/event-stream",
+                                              "User-Agent": USER_AGENT})
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as r:
+                raw = r.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as e:
+            what = {429: "Exa's free rate limit is reached (an EXA_API_KEY lifts it)",
+                    401: "the Exa API key was rejected", 403: "Exa refused the request"
+                    }.get(e.code, f"HTTP {e.code}")
+            return error_result(f"Exa search failed: {what}.")
+        except (urllib.error.URLError, OSError) as e:
+            return error_result(f"Exa search failed: {getattr(e, 'reason', e)}")
+        return format_exa(raw, n, domains)
+
+
+def format_exa(raw: str, n: int, domains: List[str]) -> Dict[str, Any]:
+    data: Any = None
+    for line in [raw] + [ln[5:] for ln in raw.splitlines() if ln.startswith("data:")]:
+        try:
+            data = json.loads(line)
+            break
+        except ValueError:
+            continue
+    if not isinstance(data, dict):
+        return error_result("Exa search returned no readable answer.")
+    if "error" in data:
+        return error_result(f"Exa search failed: {str(data['error'].get('message', data['error']))[:300]}")
+    res = data.get("result") or {}
+    text = "".join(c.get("text", "") for c in res.get("content") or [] if isinstance(c, dict))
+    if res.get("isError"):
+        return error_result(f"Exa search failed: {text.strip()[:300] or 'error'}")
+    blocks = [b.strip() for b in text.split("\n---\n") if "URL:" in b]
+    if domains:
+        def host_ok(block: str) -> bool:
+            url = next((ln[4:].strip() for ln in block.splitlines() if ln.startswith("URL:")), "")
+            host = (urllib.parse.urlparse(url).hostname or "").lower()
+            return any(host == d.lower() or host.endswith("." + d.lower()) for d in domains)
+        blocks = [b for b in blocks if host_ok(b)]
+    if not blocks:
+        return error_result("Exa found no results" + (" on those sites." if domains else "."))
+    out = []
+    for b in blocks[:n]:
+        lines = [ln for ln in b.splitlines()
+                 if not ln.startswith(("Published: N/A", "Author: N/A"))]
+        b = "\n".join(lines).strip()
+        if len(b) > EXA_BLOCK:
+            b = b[:EXA_BLOCK].rstrip() + " …"
+        out.append(f"{len(out) + 1}. {b}")
+    return {"content": [{"type": "text", "text": "\n\n".join(out)}], "isError": False}
+
+
+class Chain:
+    """Tries each backend in order until one gives results."""
+
+    def __init__(self, backends: List[Any]):
+        self.backends = backends
+        self.timeout = sum(b.timeout for b in backends)
+
+    def search(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        parsed = parse_args(args)
+        if isinstance(parsed, dict):
+            return parsed
+        failed: List[str] = []
+        res: Dict[str, Any] = error_result("No search backend is set up.")
+        for b in self.backends:
+            res = b.run(*parsed)
+            if not res["isError"]:
+                if failed:
+                    res["content"][0]["text"] = (f"(From {b.name}; " + " ".join(failed) + ")\n\n"
+                                                 + res["content"][0]["text"])
+                return res
+            failed.append(res["content"][0]["text"])
+        if len(failed) > 1:
+            res["content"][0]["text"] = "Every search backend failed. " + " ".join(failed)
+        return res
+
+    def close(self) -> None:
+        for b in self.backends:
+            if hasattr(b, "close"):
+                b.close()
 
 
 def tavily_http_error(code: int, body: str) -> str:
@@ -326,7 +422,7 @@ class Server:
                 continue
             self.handle(msg)
         for t in self.threads:
-            t.join(timeout=2 * self.searcher.timeout + 5)  # Tavily, then the fallback
+            t.join(timeout=self.searcher.timeout + 5)  # every backend in turn
 
 
 def main() -> int:
@@ -336,21 +432,24 @@ def main() -> int:
         timeout = float(os.environ.get("LAL_WEB_SEARCH_TIMEOUT") or DEFAULT_TIMEOUT)
     except ValueError:
         timeout = DEFAULT_TIMEOUT
-    claude_search = None
-    backend = os.environ.get("LAL_WEB_SEARCH_BACKEND") or "claude"
-    if backend != "tavily" or os.environ.get("LAL_WEB_SEARCH_FALLBACK") == "claude":
-        claude_search = Searcher(claude, model, timeout)
-    searcher: Any = claude_search
-    if backend == "tavily":
-        searcher = TavilySearcher(os.environ.get("LAL_WEB_SEARCH_TAVILY_KEY_ENV") or "TAVILY_API_KEY",
-                                  os.environ.get("LAL_WEB_SEARCH_TAVILY_DEPTH") or "basic",
-                                  timeout, claude_search,
-                                  os.environ.get("LAL_WEB_SEARCH_TAVILY_URL") or TAVILY_URL)
+    backends: List[Any] = []
+    for name in (os.environ.get("LAL_WEB_SEARCH_ORDER") or "exa,tavily,claude").split(","):
+        name = name.strip()
+        if name == "exa":
+            backends.append(ExaSearcher(os.environ.get("LAL_WEB_SEARCH_EXA_KEY_ENV") or "EXA_API_KEY",
+                                        timeout, os.environ.get("LAL_WEB_SEARCH_EXA_URL") or EXA_URL))
+        elif name == "tavily":
+            backends.append(TavilySearcher(
+                os.environ.get("LAL_WEB_SEARCH_TAVILY_KEY_ENV") or "TAVILY_API_KEY",
+                os.environ.get("LAL_WEB_SEARCH_TAVILY_DEPTH") or "basic", timeout,
+                os.environ.get("LAL_WEB_SEARCH_TAVILY_URL") or TAVILY_URL))
+        elif name == "claude":
+            backends.append(Searcher(claude, model, timeout))
+    chain = Chain(backends)
     try:
-        Server(searcher).serve()
+        Server(chain).serve()
     finally:
-        if claude_search is not None:
-            claude_search.close()
+        chain.close()
     return 0
 
 
