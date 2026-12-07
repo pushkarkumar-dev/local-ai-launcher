@@ -422,7 +422,12 @@ Claude Code 2.1.33x starts in **auto** mode by default. Auto mode asks a safety 
 
 Claude Code's built-in **WebSearch** is a server tool: Anthropic's API runs the search. A local model can't, so the tool comes back empty, with no error, and the model concludes there is nothing on the web. **WebFetch** is different: Claude Code downloads the page itself and the local model reads it, so it works as is.
 
-So claude-local hides the built-in WebSearch (`"permissions": {"deny": ["WebSearch"]}` in its `--settings`) and adds a **`web_search` tool**: `launcher/web_search_mcp.py`, a small stdio MCP server loaded in every session, also with `--no-mcp` (it adds a few hundred prompt tokens). Each search runs
+So claude-local hides the built-in WebSearch (`"permissions": {"deny": ["WebSearch"]}` in its `--settings`) and adds a **`web_search` tool**: `launcher/web_search_mcp.py`, a small stdio MCP server loaded in every session, also with `--no-mcp` (it adds a few hundred prompt tokens). It searches with one of two backends:
+
+- **Tavily**, when `$TAVILY_API_KEY` is set: one request to Tavily's search API (`https://api.tavily.com/search`), 1 credit a search (`"tavily_depth": "advanced"`: 2). It returns up to 10 results, each with title, URL and up to 500 characters of the page's text, so the local model often needs no WebFetch at all. The key stays in your environment: the session's MCP file only names the variable, and the server inherits it.
+- **Headless Claude Code** otherwise, and as the fallback when a Tavily search fails (credits used up, key rejected, network); the result then says that Tavily failed and why.
+
+The headless Claude Code search runs
 
 ```bash
 claude -p "<search task>" --model haiku --tools WebSearch --strict-mcp-config --setting-sources "" …
@@ -430,11 +435,11 @@ claude -p "<search task>" --model haiku --tools WebSearch --strict-mcp-config --
 
 with **your own Claude Code login** (your subscription; no API key, no separate bill; it counts towards your plan's usage), in an empty temporary folder, with no MCP servers or settings files, and with every `ANTHROPIC_*` / `CLAUDE_CODE_*` variable removed so it can't follow the local session's routing. Claude Haiku returns up to 10 results (title, URL, one line each); the local model then reads the pages it wants with WebFetch. Searches in parallel run in parallel.
 
-- **Config**, under `"claude"`: `"web_search": {"enabled": true, "model": "haiku", "timeout_seconds": 120}`, or `"web_search": false`. `--no-web-search` turns it off for one session. The built-in WebSearch stays hidden either way.
+- **Config**, under `"claude"`: `"web_search": {"enabled": true, "backend": "auto", "model": "haiku", "timeout_seconds": 120, "tavily_key_env": "TAVILY_API_KEY", "tavily_depth": "basic"}`, or `"web_search": false`. `"backend"`: `"auto"` (Tavily when the key is set, Claude Code otherwise and as fallback), `"tavily"` (Tavily only; the launch stops if the key is not set) or `"claude"`. `"tavily_key_env"` names the variable that holds the key; the key itself never goes in the config. `--no-web-search` turns it off for one session. The built-in WebSearch stays hidden either way. The summary before launch shows which backend the session uses.
 - **Pre-approved** (`"permissions": {"allow": ["mcp__web-search__web_search"]}`), so it never waits for a prompt or an auto-mode check.
 - **Not with your own `--mcp-config`**: then claude-local adds nothing to it.
 - **Not signed in** (`claude` was never logged in to claude.ai): each search returns an error that says to run `claude` and `/login`. `--bare` can't be used for the search, because it never reads the subscription login.
-- **Privacy:** the search queries go to Anthropic; your code, prompts and the local model's answers don't.
+- **Privacy:** the search queries go to Tavily or Anthropic; your code, prompts and the local model's answers don't.
 
 | Test (2026-12-05, Claude Code 2.1.337) | Result |
 |---|---|
@@ -479,7 +484,7 @@ local-ai-launcher/
   launcher/mcp_filter.py      stdio proxy that keeps only some tools of an MCP server
   launcher/compat_shim.py     127.0.0.1 compatibility shim (system/developer messages)
   launcher/web_search.py      claude-local's web_search settings and MCP server entry
-  launcher/web_search_mcp.py  stdio MCP server: web search through headless Claude Code
+  launcher/web_search_mcp.py  stdio MCP server: web search through Tavily or headless Claude Code
   launcher/codex.py           codex-local
   launcher/doctor.py          local-ai-launcher doctor
   config/config.example.json  template; config.json is your copy (git-ignored)

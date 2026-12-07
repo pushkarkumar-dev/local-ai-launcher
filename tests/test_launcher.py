@@ -43,7 +43,7 @@ _ISOLATED = tempfile.mkdtemp(prefix="lal-test-")  # never read the real ~/.claud
 
 def clean_env(**extra) -> dict:
     env = {k: v for k, v in os.environ.items()
-           if not k.startswith(("LMSTUDIO_", "LOCAL_AI_LAUNCHER", "ANTHROPIC_"))
+           if not k.startswith(("LMSTUDIO_", "LOCAL_AI_LAUNCHER", "ANTHROPIC_", "TAVILY_"))
            and k not in ("OLLAMA_URL", "VLLM_URL", "CLAUDE_CONFIG_DIR")}
     env.update({"NO_COLOR": "1", "LOCAL_AI_LAUNCHER_NO_TTY": "1",
                 "LOCAL_AI_LAUNCHER_NO_LMS": "1",

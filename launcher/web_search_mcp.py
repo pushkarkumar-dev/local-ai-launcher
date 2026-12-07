@@ -1,4 +1,4 @@
-"""web_search MCP server: web search for local models through headless Claude Code.
+"""web_search MCP server: web search for local models, through Tavily or headless Claude Code.
 
 Why: Claude Code's built-in WebSearch is a server tool that runs on
 Anthropic's API. A local model (LM Studio, vLLM, Basalt…) can't run it, so it
@@ -16,9 +16,19 @@ ANTHROPIC_* / CLAUDE_CODE_* variable removed so it can't follow the local
 session's routing. It returns Claude's list of results (title, URL, one
 line each); the local model then reads pages with WebFetch.
 
+Or, with LAL_WEB_SEARCH_BACKEND=tavily, each call is one request to
+Tavily's search API (https://api.tavily.com/search, 1 credit a basic search,
+2 an advanced one) with the key from the variable LAL_WEB_SEARCH_TAVILY_KEY_ENV
+names (default TAVILY_API_KEY). The key itself is never in the server entry:
+the server inherits it from the session's environment. With
+LAL_WEB_SEARCH_FALLBACK=claude, a failed Tavily search (no credits left, key
+rejected, network) runs the headless Claude search instead.
+
 Settings come from the environment the launcher writes into the server
 entry: LAL_WEB_SEARCH_CLAUDE (claude binary), LAL_WEB_SEARCH_MODEL
-(default haiku), LAL_WEB_SEARCH_TIMEOUT (seconds, default 120).
+(default haiku), LAL_WEB_SEARCH_TIMEOUT (seconds, default 120),
+LAL_WEB_SEARCH_BACKEND (claude or tavily), LAL_WEB_SEARCH_TAVILY_DEPTH
+(basic or advanced), LAL_WEB_SEARCH_FALLBACK.
 
 Messages are newline-delimited JSON-RPC (the MCP stdio transport). Calls run
 in threads, so parallel searches don't wait for each other.
@@ -33,6 +43,8 @@ import subprocess
 import sys
 import tempfile
 import threading
+import urllib.error
+import urllib.request
 from typing import Any, Dict, List, Optional
 
 SERVER_NAME = "web-search"
@@ -41,6 +53,8 @@ VERSION = "1.0.0"
 DEFAULT_MODEL = "haiku"
 DEFAULT_TIMEOUT = 120.0
 MAX_RESULTS = 10
+TAVILY_URL = "https://api.tavily.com/search"
+TAVILY_SNIPPET = 500  # characters of each result's content passed on
 
 TOOL = {
     "name": TOOL_NAME,
@@ -71,7 +85,7 @@ SYSTEM_PROMPT = (
 # Removed from the search process's environment: the local session's routing
 # (ANTHROPIC_BASE_URL, model names, the placeholder token…) and Claude Code's
 # own markers, so the search uses the user's normal login.
-STRIPPED_PREFIXES = ("ANTHROPIC_", "CLAUDE_CODE_", "LAL_WEB_SEARCH_")
+STRIPPED_PREFIXES = ("ANTHROPIC_", "CLAUDE_CODE_", "LAL_WEB_SEARCH_", "TAVILY_")
 STRIPPED_NAMES = ("CLAUDECODE",)
 
 
@@ -82,6 +96,21 @@ def search_prompt(query: str, max_results: int, domains: List[str]) -> str:
             f"Each item: the page title in bold, the URL, then one line on what the page says that "
             f"is relevant to the search (facts, numbers, dates). If nothing relevant was found, "
             f"say so in one line.")
+
+
+def parse_args(args: Dict[str, Any]):
+    """(query, max_results, domains) or an error result."""
+    query = args.get("query")
+    if not isinstance(query, str) or not query.strip():
+        return error_result("web_search needs a non-empty 'query'.")
+    try:
+        n = int(args.get("max_results") or 5)
+    except (TypeError, ValueError):
+        n = 5
+    n = max(1, min(MAX_RESULTS, n))
+    domains = [d.strip() for d in (args.get("allowed_domains") or [])
+               if isinstance(d, str) and d.strip()]
+    return query.strip(), n, domains
 
 
 def child_env(base: Dict[str, str]) -> Dict[str, str]:
@@ -105,17 +134,14 @@ class Searcher:
                 "--output-format", "json"]
 
     def search(self, args: Dict[str, Any]) -> Dict[str, Any]:
-        query = args.get("query")
-        if not isinstance(query, str) or not query.strip():
-            return error_result("web_search needs a non-empty 'query'.")
+        parsed = parse_args(args)
+        if isinstance(parsed, dict):
+            return parsed
+        return self.run(*parsed)
+
+    def run(self, query: str, n: int, domains: List[str]) -> Dict[str, Any]:
         try:
-            n = int(args.get("max_results") or 5)
-        except (TypeError, ValueError):
-            n = 5
-        n = max(1, min(MAX_RESULTS, n))
-        domains = [d for d in (args.get("allowed_domains") or []) if isinstance(d, str) and d.strip()]
-        try:
-            out = subprocess.run(self.argv(search_prompt(query.strip(), n, domains)),
+            out = subprocess.run(self.argv(search_prompt(query, n, domains)),
                                  capture_output=True, text=True, timeout=self.timeout,
                                  cwd=self.workdir, env=child_env(dict(os.environ)),
                                  stdin=subprocess.DEVNULL)
@@ -128,6 +154,86 @@ class Searcher:
 
     def close(self) -> None:
         shutil.rmtree(self.workdir, ignore_errors=True)
+
+
+class TavilySearcher:
+    """One POST to Tavily's search API per call. `fallback` (a Searcher) runs
+    when Tavily fails, e.g. when the plan's credits are used up."""
+
+    def __init__(self, key_env: str, depth: str, timeout: float,
+                 fallback: Optional[Searcher] = None, url: str = TAVILY_URL):
+        self.key_env = key_env
+        self.depth = depth
+        self.timeout = timeout
+        self.fallback = fallback
+        self.url = url
+
+    def search(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        parsed = parse_args(args)
+        if isinstance(parsed, dict):
+            return parsed
+        res = self.run(*parsed)
+        if res["isError"] and self.fallback is not None:
+            why = res["content"][0]["text"]
+            alt = self.fallback.run(*parsed)
+            if not alt["isError"]:
+                alt["content"][0]["text"] = (f"(Tavily failed, so this came from Claude's web "
+                                             f"search: {why})\n\n" + alt["content"][0]["text"])
+            else:
+                alt["content"][0]["text"] = why + " Claude's web search also failed: " + \
+                    alt["content"][0]["text"]
+            return alt
+        return res
+
+    def run(self, query: str, n: int, domains: List[str]) -> Dict[str, Any]:
+        key = os.environ.get(self.key_env, "").strip()
+        if not key:
+            return error_result(f"Tavily search: ${self.key_env} is not set in this session.")
+        body: Dict[str, Any] = {"query": query, "max_results": n, "search_depth": self.depth}
+        if domains:
+            body["include_domains"] = domains
+        req = urllib.request.Request(self.url, data=json.dumps(body).encode(), method="POST",
+                                     headers={"Content-Type": "application/json",
+                                              "Authorization": f"Bearer {key}"})
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as r:
+                data = json.loads(r.read().decode("utf-8", "replace"))
+        except urllib.error.HTTPError as e:
+            return error_result(tavily_http_error(e.code, e.read().decode("utf-8", "replace")))
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            return error_result(f"Tavily search failed: {getattr(e, 'reason', e)}")
+        return format_tavily(data)
+
+
+def tavily_http_error(code: int, body: str) -> str:
+    detail = body.strip()[:300]
+    try:
+        d = json.loads(body).get("detail")
+        detail = (d.get("error") if isinstance(d, dict) else d) or detail
+    except (ValueError, AttributeError):
+        pass
+    what = {401: "the API key was rejected", 429: "too many requests, try again shortly",
+            432: "the plan's credits are used up", 433: "the pay-as-you-go limit is reached"
+            }.get(code, f"HTTP {code}")
+    return f"Tavily search failed: {what} ({detail})."
+
+
+def format_tavily(data: Any) -> Dict[str, Any]:
+    results = data.get("results") if isinstance(data, dict) else None
+    if not isinstance(results, list):
+        return error_result("Tavily search returned no result list.")
+    lines = []
+    for r in results:
+        if not isinstance(r, dict) or not r.get("url"):
+            continue
+        snippet = " ".join(str(r.get("content") or "").split())
+        if len(snippet) > TAVILY_SNIPPET:
+            snippet = snippet[:TAVILY_SNIPPET].rstrip() + "…"
+        lines.append(f"{len(lines) + 1}. **{str(r.get('title') or r['url']).strip()}**\n"
+                     f"   {r['url']}\n   {snippet}".rstrip())
+    if not lines:
+        return {"content": [{"type": "text", "text": "No results found."}], "isError": False}
+    return {"content": [{"type": "text", "text": "\n".join(lines)}], "isError": False}
 
 
 def parse_output(code: int, stdout: str, stderr: str) -> Dict[str, Any]:
@@ -158,7 +264,7 @@ def error_result(message: str) -> Dict[str, Any]:
 
 
 class Server:
-    def __init__(self, searcher: Searcher, out=None):
+    def __init__(self, searcher: Any, out=None):
         self.searcher = searcher
         self.out = out or sys.stdout
         self.lock = threading.Lock()
@@ -220,7 +326,7 @@ class Server:
                 continue
             self.handle(msg)
         for t in self.threads:
-            t.join(timeout=self.searcher.timeout + 5)
+            t.join(timeout=2 * self.searcher.timeout + 5)  # Tavily, then the fallback
 
 
 def main() -> int:
@@ -230,11 +336,21 @@ def main() -> int:
         timeout = float(os.environ.get("LAL_WEB_SEARCH_TIMEOUT") or DEFAULT_TIMEOUT)
     except ValueError:
         timeout = DEFAULT_TIMEOUT
-    searcher = Searcher(claude, model, timeout)
+    claude_search = None
+    backend = os.environ.get("LAL_WEB_SEARCH_BACKEND") or "claude"
+    if backend != "tavily" or os.environ.get("LAL_WEB_SEARCH_FALLBACK") == "claude":
+        claude_search = Searcher(claude, model, timeout)
+    searcher: Any = claude_search
+    if backend == "tavily":
+        searcher = TavilySearcher(os.environ.get("LAL_WEB_SEARCH_TAVILY_KEY_ENV") or "TAVILY_API_KEY",
+                                  os.environ.get("LAL_WEB_SEARCH_TAVILY_DEPTH") or "basic",
+                                  timeout, claude_search,
+                                  os.environ.get("LAL_WEB_SEARCH_TAVILY_URL") or TAVILY_URL)
     try:
         Server(searcher).serve()
     finally:
-        searcher.close()
+        if claude_search is not None:
+            claude_search.close()
     return 0
 
 

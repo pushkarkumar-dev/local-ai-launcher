@@ -12,7 +12,9 @@ import subprocess
 import sys
 import tempfile
 import time
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -55,6 +57,49 @@ def make_fake_claude(dirpath: str) -> str:
     return path
 
 
+class FakeTavily:
+    """A local stand-in for https://api.tavily.com/search. `status` picks the
+    answer; every request body and Authorization header is recorded."""
+
+    def __init__(self, status=200):
+        self.status = status
+        self.requests = []
+        fake = self
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                fake.requests.append({"path": self.path, "body": body,
+                                      "auth": self.headers.get("Authorization")})
+                if fake.status == 200:
+                    n = body["max_results"]
+                    out = {"query": body["query"], "results": [
+                        {"title": f"Page {i}", "url": f"https://site{i}.example/",
+                         "content": "  word " * 200, "score": 0.9} for i in range(n)]}
+                else:
+                    out = {"detail": {"error": "This request exceeds your plan's set usage limit."}}
+                data = json.dumps(out).encode()
+                self.send_response(fake.status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}/search"
+
+    def __enter__(self):
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        return self
+
+    def __exit__(self, *a):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
 class McpServerTests(unittest.TestCase):
     def setUp(self):
         self.td = tempfile.TemporaryDirectory()
@@ -64,13 +109,15 @@ class McpServerTests(unittest.TestCase):
     def tearDown(self):
         self.td.cleanup()
 
-    def converse(self, messages, mode="ok", timeout="30"):
-        env = dict(os.environ, LAL_WEB_SEARCH_CLAUDE=self.claude, LAL_WEB_SEARCH_MODEL="haiku",
+    def converse(self, messages, mode="ok", timeout="30", **extra):
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("LAL_", "TAVILY_"))}
+        env.update(LAL_WEB_SEARCH_CLAUDE=self.claude, LAL_WEB_SEARCH_MODEL="haiku",
                    LAL_WEB_SEARCH_TIMEOUT=timeout, FAKE_SEARCH_MODE=mode, FAKE_SEARCH_LOG=self.log,
                    # what a claude-local session puts in its MCP servers' environment
                    ANTHROPIC_BASE_URL="http://127.0.0.1:9", ANTHROPIC_AUTH_TOKEN="vllm",
                    ANTHROPIC_MODEL="local-model", CLAUDE_CODE_MAX_CONTEXT_TOKENS="1000",
                    CLAUDECODE="1")
+        env.update(extra)
         inp = "".join(json.dumps(m) + "\n" for m in messages)
         out = subprocess.run([sys.executable, "-I", SERVER], input=inp, capture_output=True,
                              text=True, env=env, timeout=60)
@@ -79,6 +126,8 @@ class McpServerTests(unittest.TestCase):
         return {r["id"]: r for r in replies}
 
     def calls(self):
+        if not os.path.exists(self.log):
+            return []
         with open(self.log) as f:
             return [json.loads(line) for line in f]
 
@@ -157,6 +206,53 @@ class McpServerTests(unittest.TestCase):
         self.assertTrue(all(not x["result"]["isError"] for x in r.values()))
         self.assertLess(time.time() - t0, 3.5)  # 4 searches of 1 s each, not one after another
 
+    def tavily_env(self, tav, fallback=False, key="tvly-test-key"):
+        env = dict(LAL_WEB_SEARCH_BACKEND="tavily", LAL_WEB_SEARCH_TAVILY_URL=tav.url,
+                   LAL_WEB_SEARCH_TAVILY_KEY_ENV="MY_TAVILY", LAL_WEB_SEARCH_TAVILY_DEPTH="basic")
+        if key:
+            env["MY_TAVILY"] = key
+        if fallback:
+            env["LAL_WEB_SEARCH_FALLBACK"] = "claude"
+        return env
+
+    def test_tavily_search(self):
+        with FakeTavily() as tav:
+            r = self.converse([self.call(1, {"query": "latest python", "max_results": 3,
+                                             "allowed_domains": ["python.org"]})],
+                              **self.tavily_env(tav))
+        res = r[1]["result"]
+        self.assertFalse(res["isError"])
+        text = res["content"][0]["text"]
+        self.assertIn("1. **Page 0**\n   https://site0.example/", text)
+        self.assertIn("3. **Page 2**", text)
+        self.assertIn("…", text)  # long content is cut
+        self.assertLess(len(text), 3 * 600)
+        (req,) = tav.requests
+        self.assertEqual(req["auth"], "Bearer tvly-test-key")
+        self.assertEqual(req["body"], {"query": "latest python", "max_results": 3,
+                                       "search_depth": "basic",
+                                       "include_domains": ["python.org"]})
+        self.assertEqual(self.calls(), [])  # Claude Code was not run
+
+    def test_tavily_errors_and_fallback(self):
+        with FakeTavily(status=432) as tav:
+            r = self.converse([self.call(1, {"query": "x"})], **self.tavily_env(tav))
+            res = r[1]["result"]
+            self.assertTrue(res["isError"])
+            self.assertIn("credits are used up", res["content"][0]["text"])
+            self.assertEqual(self.calls(), [])
+            r = self.converse([self.call(1, {"query": "x"})], **self.tavily_env(tav, fallback=True))
+        res = r[1]["result"]
+        self.assertFalse(res["isError"])
+        self.assertIn("Tavily failed", res["content"][0]["text"])
+        self.assertIn("https://example.com/", res["content"][0]["text"])
+        (c,) = self.calls()
+        self.assertEqual(c["env"], [])  # no LAL_* (or Tavily) variables reach claude
+        with FakeTavily() as tav:
+            r = self.converse([self.call(1, {"query": "x"})], **self.tavily_env(tav, key=""))
+        self.assertIn("$MY_TAVILY is not set", r[1]["result"]["content"][0]["text"])
+        self.assertEqual(tav.requests, [])
+
 
 class LauncherTests(AgentHarness):
     def session_servers(self, argv):
@@ -165,10 +261,11 @@ class LauncherTests(AgentHarness):
         with open(argv[argv.index("--mcp-config") + 1]) as f:
             return json.load(f)["mcpServers"]
 
-    def run_claude(self, args, **cfg):
+    def run_claude(self, args, env=None, **cfg):
         with FakeLMStudio() as srv:
             config = write_config(self.tmp, [{"provider": "lmstudio", "url": srv.url}], **cfg)
-            r = self.run_cmd("claude-local", ["--model", MODEL, "--yes"] + args, config=config)
+            r = self.run_cmd("claude-local", ["--model", MODEL, "--yes"] + args, config=config,
+                             **(env or {}))
         self.assertEqual(r.returncode, 0, r.stderr)
         return r, self.agent_record()["argv"]
 
@@ -205,6 +302,47 @@ class LauncherTests(AgentHarness):
             settings = json.loads(argv[argv.index("--settings") + 1])
             self.assertEqual(settings["permissions"]["deny"], ["WebSearch"])
             self.assertNotIn("allow", settings["permissions"])
+
+    def test_tavily_backend(self):
+        key = "tvly-secret-value-123"
+        # auto + key set: Tavily, with Claude Code as the fallback; the key stays out of the file
+        r, argv = self.run_claude(["--no-mcp"], env={"TAVILY_API_KEY": key},
+                                  claude={"web_search": True})
+        env = self.session_servers(argv)["web-search"]["env"]
+        self.assertEqual(env["LAL_WEB_SEARCH_BACKEND"], "tavily")
+        self.assertEqual(env["LAL_WEB_SEARCH_TAVILY_KEY_ENV"], "TAVILY_API_KEY")
+        self.assertEqual(env["LAL_WEB_SEARCH_FALLBACK"], "claude")
+        self.assertNotIn(key, json.dumps(argv) + r.stdout + r.stderr)
+        self.assertIn("Tavily (basic, 1 credit a search", r.stderr)
+        # auto without a key: Claude Code
+        r, argv = self.run_claude(["--no-mcp"], claude={"web_search": True})
+        env = self.session_servers(argv)["web-search"]["env"]
+        self.assertEqual(env["LAL_WEB_SEARCH_BACKEND"], "claude")
+        self.assertNotIn("LAL_WEB_SEARCH_FALLBACK", env)
+        # tavily only, another variable, advanced
+        r, argv = self.run_claude(["--no-mcp"], env={"MY_TAV": key}, claude={"web_search": {
+            "backend": "tavily", "tavily_key_env": "MY_TAV", "tavily_depth": "advanced"}})
+        env = self.session_servers(argv)["web-search"]["env"]
+        self.assertEqual(env["LAL_WEB_SEARCH_TAVILY_KEY_ENV"], "MY_TAV")
+        self.assertEqual(env["LAL_WEB_SEARCH_TAVILY_DEPTH"], "advanced")
+        self.assertNotIn("LAL_WEB_SEARCH_FALLBACK", env)
+        # backend "claude" ignores the key
+        r, argv = self.run_claude(["--no-mcp"], env={"TAVILY_API_KEY": key},
+                                  claude={"web_search": {"backend": "claude"}})
+        self.assertEqual(self.session_servers(argv)["web-search"]["env"]["LAL_WEB_SEARCH_BACKEND"],
+                         "claude")
+
+    def test_tavily_config_errors(self):
+        for cfg, msg in (({"backend": "tavily"}, "TAVILY_API_KEY is not set"),
+                         ({"backend": "bing"}, "backend must be one of"),
+                         ({"tavily_key_env": "tvly-abc-123"}, "variable NAME"),
+                         ({"tavily_depth": "deep"}, "tavily_depth")):
+            with FakeLMStudio() as srv:
+                config = write_config(self.tmp, [{"provider": "lmstudio", "url": srv.url}],
+                                      claude={"web_search": cfg})
+                r = self.run_cmd("claude-local", ["--model", MODEL, "--yes"], config=config)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn(msg, r.stderr)
 
     def test_permission_mode(self):
         # default: acceptEdits, not Claude Code's auto (its check runs on the local model)

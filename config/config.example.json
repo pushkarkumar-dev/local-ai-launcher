@@ -39,7 +39,7 @@
     "disable_experimental_betas": true,
     "disable_nonessential_traffic": true,
     "extra_env": {},
-    "web_search": {"enabled": true, "model": "haiku", "timeout_seconds": 120},
+    "web_search": {"enabled": true, "backend": "auto", "model": "haiku", "timeout_seconds": 120, "tavily_key_env": "TAVILY_API_KEY", "tavily_depth": "basic"},
     "permission_mode": "acceptEdits"
   },
   "codex": {

@@ -104,11 +104,13 @@ to "on", "off" or "pick" (straight to the checklist) to skip the question.
 
 Web search: Claude Code's built-in WebSearch runs on Anthropic's servers, so a
 local model gets nothing back from it. claude-local hides it and adds a
-web_search tool (an MCP server, loaded even with --no-mcp) that runs a short
-headless `claude -p` search with your own Claude Code login (subscription, no
-API key; Haiku by default, about 10 s per search). WebFetch is unchanged.
-Settings: "web_search" under "claude" in config/config.json, e.g.
-{"enabled": true, "model": "haiku", "timeout_seconds": 120}.
+web_search tool (an MCP server, loaded even with --no-mcp). With
+$TAVILY_API_KEY set it asks Tavily's search API (1 credit a search, about
+1-2 s); otherwise, or when a Tavily search fails, it runs a short headless
+`claude -p` search with your own Claude Code login (subscription, no API key;
+Haiku by default, about 10 s). WebFetch is unchanged. Settings: "web_search"
+under "claude" in config/config.json, e.g. {"backend": "auto", "model":
+"haiku", "tavily_depth": "basic"}; backend "tavily" or "claude" forces one.
 
 Permission mode: claude-local starts Claude Code in acceptEdits, not auto.
 Auto mode's safety check runs on the local model (25-80 s per tool call, and
