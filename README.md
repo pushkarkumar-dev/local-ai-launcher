@@ -457,9 +457,11 @@ with **your own Claude Code login** (your subscription; no API key, no separate 
 
 Claude Code can leave MCP tool definitions out of each request until the model asks for one: its `ToolSearch` tool answers `select:NAME` with `tool_reference` blocks, and the server adds those tools' definitions. That needs Claude Code's experimental betas, which claude-local otherwise turns off (`CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1`) because not every server accepts the extra request fields; `ENABLE_TOOL_SEARCH=true` alone changes nothing while they are off.
 
-- **When it is on:** `"tool_search"` under `"claude"`: `"auto"` (default) turns it on for Basalt servers (`owned_by: "basalt"` in `/v1/models`), where it was tested; `true` for every server; `false` never. The launch summary shows a *Tool search* row.
+- **When it is on:** `"tool_search"` under `"claude"`: `"auto"` (default) turns it on for Basalt servers (`owned_by: "basalt"` in `/v1/models`) and LM Studio, where it was tested; `true` for every server; `false` never. The launch summary shows a *Tool search* row.
 - **What changes:** `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS` is not set and `ENABLE_TOOL_SEARCH=true` is. The config's `"mcp_tools"` lists are not applied, since tool search already keeps the definitions out and the model then sees every tool with its own description. A `--mcp-tools` flag still applies. codex-local is unchanged.
-- **Weak models:** the model has to write `select:` queries with exact tool names. An 8B model on LM Studio got it wrong (`select:comfy-gateway get_queue`), found nothing and ran out of context; that is why `"auto"` stays off outside Basalt.
+- **Who adds a found tool:** Basalt does it itself. LM Studio refuses a `tool_reference` block inside a `tool_result` (`content.0.type: Invalid literal value, expected "text"`), and Claude Code then sends every tool in full for the rest of the session. So for LM Studio, and for other servers with `"tool_search": true`, the compatibility shim does the server's part (`--resolve-tool-refs`): each `tool_reference` becomes a short text block, the tools it names lose `defer_loading`, and deferred tools nobody asked for are left out of `tools`. Without the shim (`--no-shim`), `"auto"` leaves tool search off for LM Studio.
+- **Cost of loading a tool:** the tool list changes, so the server's prompt cache misses once and the whole prompt is read again: about 15 s for 23K tokens on LM Studio (Spark), under 4 s on Basalt.
+- **Weak models:** the model has to write `select:` queries with exact tool names. An 8B model got it wrong (`select:comfy-gateway get_queue`) and found nothing; the 35B models wrote them right every time.
 
 | Test (2026-12-08, Claude Code 2.1.339, comfy-gateway's 114 tools, "call get_queue") | First prompt | Result |
 |---|---|---|
@@ -468,6 +470,9 @@ Claude Code can leave MCP tool definitions out of each request until the model a
 | Basalt on the Windows workstation, the same two runs | 30,426 / 23,683 tokens | both called `get_queue`; 3 s each |
 | All 114 tools, no tool search (for scale) | 114,257 tokens | |
 | LM Studio (Mac, qwen3-vl-8b), tool search | 27K tokens | request accepted; the model's search query was wrong |
+| LM Studio (Spark, qwen4-35b-a3b-uncensored, 64K context), `"mcp_tools"` cut to 6 tools | 29,897 tokens | called `get_queue`; 20 s |
+| The same, tool search, no shim fix | 23,445 tokens | search right, then LM Studio refused the `tool_reference`; Claude Code fell back to all tools: 113,911 tokens, over the 64K context (3 of 3 runs) |
+| The same, tool search through the shim | 23,432 tokens | 4 of 4 runs right: `get_queue` by name (2 runs, 29 s and 82 s), found from a description of what it does (32 s), and `get_queue` + `describe_workflow` (141 s) |
 
 ### Keeping only some tools of a server (`--mcp-tools`)
 

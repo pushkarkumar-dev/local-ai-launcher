@@ -505,7 +505,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         shim = use_shim(settings, opts)
         mcp = choose_mcp(settings, opts, ui)
         cli = cli_filters(opts.mcp_tools)
-        tsearch = tool_search_settings(settings.claude, target.model.engine)
+        tsearch = tool_search_settings(settings.claude, target.model.engine,
+                                       target.provider.id, shim)
         config_filters = {} if tsearch.enabled else settings.mcp_tools
         session_servers, used = apply_tool_filters(mcp, merged(config_filters, cli), cli)
         search = web_search_settings(settings.claude, opts.no_web_search, claude_path)
@@ -552,7 +553,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         if mcp_file:
             write_session_config(session_servers, os.getpid())
         if shim:
-            port = start_compat_shim(target.provider.anthropic_base_url(target.endpoint))
+            port = start_compat_shim(target.provider.anthropic_base_url(target.endpoint),
+                                     resolve_tool_refs=tsearch.via_shim)
             cmd, env, _ = build_launch(target, settings, claude_path, opts.passthrough,
                                        dict(os.environ), base_url=f"http://127.0.0.1:{port}",
                                        strict_mcp=mcp.strict, mcp_config=mcp_file,

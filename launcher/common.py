@@ -303,7 +303,7 @@ def shell_quote_cmd(argv: List[str]) -> str:
 SHIM_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "compat_shim.py")
 
 
-def start_compat_shim(upstream: str, timeout: float = 10.0) -> int:
+def start_compat_shim(upstream: str, timeout: float = 10.0, resolve_tool_refs: bool = False) -> int:
     """Start launcher/compat_shim.py in its own session and return its port.
 
     It listens on 127.0.0.1 only and watches this process ID, which the agent
@@ -314,7 +314,8 @@ def start_compat_shim(upstream: str, timeout: float = 10.0) -> int:
     try:
         proc = subprocess.Popen(
             [sys.executable, "-I", SHIM_PATH, "--upstream", upstream,
-             "--watch-pid", str(os.getpid())],
+             "--watch-pid", str(os.getpid())]
+            + (["--resolve-tool-refs"] if resolve_tool_refs else []),
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             start_new_session=True, close_fds=True)
     except OSError as e:

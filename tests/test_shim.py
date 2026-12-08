@@ -16,7 +16,8 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from fakes import FakeLMStudio  # noqa: E402
-from launcher.compat_shim import fold_responses_input, fold_system_messages  # noqa: E402
+from launcher.compat_shim import (fold_responses_input, fold_system_messages,  # noqa: E402
+                                  resolve_tool_references)
 
 SHIM = ROOT / "launcher" / "compat_shim.py"
 
@@ -114,10 +115,61 @@ class ResponsesFoldTests(unittest.TestCase):
         self.assertEqual(json.dumps(body), before)
 
 
+def tool_search_body() -> dict:
+    """Shaped after Claude Code 2.1.339's second request with tool search on:
+    the ToolSearch answer comes back as tool_reference blocks."""
+    def tool(name, deferred):
+        t = {"name": name, "description": name, "input_schema": {"type": "object"}}
+        if deferred:
+            t["defer_loading"] = True
+        return t
+    return {"model": "m", "max_tokens": 5,
+            "tools": [tool("Read", False), tool("ToolSearch", False),
+                      tool("mcp__gw__get_queue", True), tool("mcp__gw__get_run", True),
+                      tool("mcp__gw__list_servers", True)],
+            "messages": [
+                {"role": "user", "content": "how many jobs wait?"},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "t1", "name": "ToolSearch",
+                     "input": {"query": "select:mcp__gw__get_queue,mcp__gw__get_run"}}]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "t1", "content": [
+                        {"type": "tool_reference", "tool_name": "mcp__gw__get_queue"},
+                        {"type": "tool_reference", "tool_name": "mcp__gw__get_run"}]},
+                    {"type": "text", "text": "<system-reminder>x</system-reminder>"}]}]}
+
+
+class ToolReferenceTests(unittest.TestCase):
+    def test_references_become_text_and_tools(self):
+        body = tool_search_body()
+        self.assertTrue(resolve_tool_references(body))
+        self.assertEqual([t["name"] for t in body["tools"]],
+                         ["Read", "ToolSearch", "mcp__gw__get_queue", "mcp__gw__get_run"])
+        self.assertFalse(any("defer_loading" in t for t in body["tools"]))
+        result = body["messages"][2]["content"][0]
+        self.assertEqual([b["type"] for b in result["content"]], ["text", "text"])
+        self.assertIn("mcp__gw__get_queue", result["content"][0]["text"])
+        self.assertNotIn("tool_reference", json.dumps(body))
+
+    def test_first_request_drops_deferred_tools(self):
+        body = tool_search_body()
+        body["messages"] = body["messages"][:1]
+        self.assertTrue(resolve_tool_references(body))
+        self.assertEqual([t["name"] for t in body["tools"]], ["Read", "ToolSearch"])
+
+    def test_untouched_without_deferred_tools(self):
+        body = tool_search_body()
+        for t in body["tools"]:
+            t.pop("defer_loading", None)
+        before = json.dumps(body)
+        self.assertEqual(resolve_tool_references(body), 0)
+        self.assertEqual(json.dumps(body), before)
+
+
 class ShimProcessTests(unittest.TestCase):
-    def start(self, upstream: str, watch_pid: int):
+    def start(self, upstream: str, watch_pid: int, *extra: str):
         proc = subprocess.Popen([sys.executable, "-I", str(SHIM), "--upstream", upstream,
-                                 "--watch-pid", str(watch_pid)],
+                                 "--watch-pid", str(watch_pid), *extra],
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                 stdin=subprocess.DEVNULL, start_new_session=True)
         line = proc.stdout.readline().decode().strip()
@@ -192,6 +244,26 @@ class ShimProcessTests(unittest.TestCase):
             except subprocess.TimeoutExpired:
                 shim.kill()
                 self.fail("shim did not exit after the session ended")
+
+    def test_resolve_tool_refs_flag(self):
+        session = subprocess.Popen(["sleep", "60"])
+        with FakeLMStudio() as srv:
+            plain, port = self.start(srv.url, session.pid)
+            fixing, port2 = self.start(srv.url, session.pid, "--resolve-tool-refs")
+            try:
+                for p, expect_refs in ((port, True), (port2, False)):
+                    conn = http.client.HTTPConnection("127.0.0.1", p, timeout=10)
+                    conn.request("POST", "/v1/messages", body=json.dumps(tool_search_body()),
+                                 headers={"Content-Type": "application/json"})
+                    self.assertEqual(conn.getresponse().status, 200)
+                    _, _, body, _ = srv.requests[-1]
+                    self.assertEqual("tool_reference" in json.dumps(body), expect_refs)
+                    self.assertEqual(len(body["tools"]), 5 if expect_refs else 4)
+            finally:
+                session.kill()
+                session.wait()
+            for proc in (plain, fixing):
+                proc.wait(timeout=5)
 
     def test_upstream_down_gives_clear_error(self):
         session = subprocess.Popen(["sleep", "60"])

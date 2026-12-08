@@ -19,6 +19,8 @@ What it does, for one session, on 127.0.0.1 and a random port:
   <system-reminder> user messages.
 * GET …/v1/models?client_version=… (Codex's model-catalog request, a format
   LM Studio doesn't serve): answered with an empty catalog.
+* With --resolve-tool-refs, POST …/v1/messages also does the server's part
+  of Claude Code's tool search (see resolve_tool_references).
 * Everything else, and every response, passes through unchanged (streaming
   included). It exits when the watched session process ends.
 
@@ -176,11 +178,65 @@ def fold_responses_input(body: Dict[str, Any]) -> int:
     return changed
 
 
-def rewrite_request(path: str, body: bytes) -> bytes:
+def resolve_tool_references(body: Dict[str, Any]) -> int:
+    """Do the server's part of Claude Code's tool search, for servers that
+    don't (LM Studio 2026-12-08 refuses a tool_reference block inside a
+    tool_result: "content.0.type: Invalid literal value, expected text", and
+    Claude Code then sends every tool in full for the rest of the session).
+
+    Claude Code marks MCP tools "defer_loading": true; its ToolSearch tool
+    answers with tool_reference blocks naming the tools the model asked for.
+    Here each tool_reference becomes a text block, the referenced tools lose
+    "defer_loading" (so the server shows them to the model), and deferred
+    tools nobody referenced are left out of "tools" altogether, which also
+    covers servers that ignore defer_loading. Returns how many blocks and
+    tools were changed."""
+    tools = body.get("tools")
+    if not isinstance(tools, list) or not any(
+            isinstance(t, dict) and t.get("defer_loading") for t in tools):
+        return 0
+    loaded: List[str] = []
+    changed = 0
+    for msg in body.get("messages") or []:
+        if not isinstance(msg, dict) or not isinstance(msg.get("content"), list):
+            continue
+        for block in msg["content"]:
+            if not (isinstance(block, dict) and block.get("type") == "tool_result"
+                    and isinstance(block.get("content"), list)):
+                continue
+            new_content = []
+            for inner in block["content"]:
+                if isinstance(inner, dict) and inner.get("type") == "tool_reference":
+                    name = str(inner.get("tool_name", ""))
+                    if name and name not in loaded:
+                        loaded.append(name)
+                    new_content.append({"type": "text", "text":
+                                        f"Tool loaded: {name}. It is in your tool list now; "
+                                        f"call it directly."})
+                    changed += 1
+                else:
+                    new_content.append(inner)
+            block["content"] = new_content
+    kept = []
+    for t in tools:
+        if isinstance(t, dict) and t.get("defer_loading"):
+            changed += 1
+            if t.get("name") in loaded:
+                t = {k: v for k, v in t.items() if k != "defer_loading"}
+                kept.append(t)
+            continue
+        kept.append(t)
+    body["tools"] = kept
+    return changed
+
+
+def rewrite_request(path: str, body: bytes, resolve_refs: bool = False) -> bytes:
     """Apply the fixes above to a request body; unknown bodies pass unchanged."""
     route = path.split("?")[0].rstrip("/")
     if route.endswith("/v1/messages"):
-        fold = fold_system_messages
+        def fold(d: Dict[str, Any]) -> int:
+            n = fold_system_messages(d)
+            return n + (resolve_tool_references(d) if resolve_refs else 0)
     elif route.endswith("/v1/responses"):
         fold = fold_responses_input
     else:
@@ -196,6 +252,7 @@ def rewrite_request(path: str, body: bytes) -> bytes:
 
 class ShimHandler(BaseHTTPRequestHandler):
     upstream: urllib.parse.ParseResult  # set on the class by serve()
+    resolve_refs = False                # --resolve-tool-refs
     protocol_version = "HTTP/1.0"       # the body ends when the connection closes
 
     def log_message(self, *args) -> None:  # stay silent; Claude owns the terminal
@@ -227,7 +284,7 @@ class ShimHandler(BaseHTTPRequestHandler):
             self.wfile.write(payload)
             return
         if body and self.command == "POST":
-            body = rewrite_request(path, body)
+            body = rewrite_request(path, body, self.resolve_refs)
 
         up = self.upstream
         base_path = up.path.rstrip("/")
@@ -282,12 +339,13 @@ def _watch(pid: int, server: ThreadingHTTPServer) -> None:
             return
 
 
-def serve(upstream: str, watch_pid: int, port: int = 0) -> None:
+def serve(upstream: str, watch_pid: int, port: int = 0, resolve_refs: bool = False) -> None:
     parsed = urllib.parse.urlparse(upstream)
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         sys.stderr.write(f"invalid upstream URL: {upstream}\n")
         sys.exit(2)
     ShimHandler.upstream = parsed
+    ShimHandler.resolve_refs = resolve_refs
     server = ThreadingHTTPServer(("127.0.0.1", port), ShimHandler)
     server.daemon_threads = True
     sys.stdout.write(f"PORT {server.server_address[1]}\n")
@@ -311,8 +369,9 @@ def main() -> None:
     ap.add_argument("--upstream", required=True)
     ap.add_argument("--watch-pid", type=int, default=0)
     ap.add_argument("--port", type=int, default=0)
+    ap.add_argument("--resolve-tool-refs", action="store_true")
     args = ap.parse_args()
-    serve(args.upstream, args.watch_pid, args.port)
+    serve(args.upstream, args.watch_pid, args.port, args.resolve_tool_refs)
 
 
 if __name__ == "__main__":

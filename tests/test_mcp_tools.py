@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from fakes import BASALT_MODEL, FakeLMStudio, FakeVLLM, write_config  # noqa: E402
+from fakes import BASALT_MODEL, VLLM_MODEL, FakeLMStudio, FakeVLLM, write_config  # noqa: E402
 from launcher.codex import filter_overrides  # noqa: E402
 from launcher.common import LauncherError  # noqa: E402
 from launcher.mcp_filter import Filter  # noqa: E402
@@ -106,11 +106,21 @@ class FilterUnitTests(unittest.TestCase):
 
 class ToolSearchSettingsTests(unittest.TestCase):
     def test_auto_true_false(self):
-        self.assertTrue(tool_search_settings({}, "basalt").enabled)
+        ts = tool_search_settings({}, "basalt", "vllm")
+        self.assertTrue(ts.enabled)
+        self.assertFalse(ts.via_shim)   # Basalt adds found tools itself
         self.assertTrue(tool_search_settings({"tool_search": "auto"}, "Basalt").enabled)
         for engine in ("vllm", "hibana", None):
-            self.assertFalse(tool_search_settings({}, engine).enabled, engine)
-        self.assertTrue(tool_search_settings({"tool_search": True}, "vllm").enabled)
+            self.assertFalse(tool_search_settings({}, engine, "vllm").enabled, engine)
+        ts = tool_search_settings({}, None, "lmstudio")
+        self.assertTrue(ts.enabled)
+        self.assertTrue(ts.via_shim)
+        self.assertFalse(tool_search_settings({}, None, "lmstudio", shim=False).enabled)
+        ts = tool_search_settings({"tool_search": True}, "vllm", "vllm")
+        self.assertTrue(ts.enabled)
+        self.assertTrue(ts.via_shim)
+        self.assertFalse(tool_search_settings({"tool_search": True}, "vllm", "vllm",
+                                              shim=False).via_shim)
         self.assertFalse(tool_search_settings({"tool_search": False}, "basalt").enabled)
         for bad in ("on", 1, None):
             with self.assertRaises(LauncherError):
@@ -185,7 +195,8 @@ class LauncherTests(AgentHarness):
         home = write_claude_json(os.path.join(self.tmp, "home"), FAKE_SERVERS)
         with FakeLMStudio("one") as srv:
             cfg = write_config(self.tmp, [{"provider": "lmstudio", "url": srv.url}],
-                               mcp_tools={"gamma": ["g1"], "beta": ["b1"]})
+                               mcp_tools={"gamma": ["g1"], "beta": ["b1"]},
+                               claude={"tool_search": False})
             r = self.run_cmd("claude-local", ["--model", MODEL, "--yes", "--mcp"], config=cfg,
                              CLAUDE_CONFIG_DIR=home)
             self.assertEqual(r.returncode, 0, r.stderr)
@@ -242,20 +253,38 @@ class LauncherTests(AgentHarness):
             self.assertEqual(env["CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS"], "1")
             self.assertIn("gamma", self._session_servers(self.agent_record()["argv"]))
 
-    def test_claude_tool_search_off_elsewhere(self):
+    def test_claude_tool_search_on_lmstudio_through_the_shim(self):
         home = write_claude_json(os.path.join(self.tmp, "home"), FAKE_SERVERS)
         with FakeLMStudio("one") as srv:
             r = self.run_cmd("claude-local", ["--model", MODEL, "--yes", "--mcp"], url=srv.url,
                              CLAUDE_CONFIG_DIR=home)
             self.assertEqual(r.returncode, 0, r.stderr)
             env = self.agent_record()["env"]
+            self.assertEqual(env["ENABLE_TOOL_SEARCH"], "true")
+            self.assertIn("auto: LM Studio; the shim adds found tools", r.stderr)
+            os.remove(self.out)
+            # Without the shim nobody would add found tools: off
+            r = self.run_cmd("claude-local", ["--model", MODEL, "--yes", "--mcp", "--no-shim"],
+                             url=srv.url, CLAUDE_CONFIG_DIR=home)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertNotIn("ENABLE_TOOL_SEARCH", self.agent_record()["env"])
+            self.assertIn("needs the compatibility shim", r.stderr)
+
+    def test_claude_tool_search_off_elsewhere(self):
+        home = write_claude_json(os.path.join(self.tmp, "home"), FAKE_SERVERS)
+        with FakeVLLM() as srv:
+            cfg = write_config(self.tmp, [{"provider": "vllm", "url": srv.url}])
+            r = self.run_cmd("claude-local", ["--model", VLLM_MODEL, "--yes", "--mcp"],
+                             config=cfg, CLAUDE_CONFIG_DIR=home)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            env = self.agent_record()["env"]
             self.assertNotIn("ENABLE_TOOL_SEARCH", env)
             self.assertEqual(env["CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS"], "1")
-            self.assertIn("off (auto: on only for Basalt servers)", r.stderr)
+            self.assertIn("off (auto: on only for Basalt and LM Studio)", r.stderr)
             os.remove(self.out)
             # --no-mcp: no row at all
-            r = self.run_cmd("claude-local", ["--model", MODEL, "--yes", "--no-mcp"], url=srv.url,
-                             CLAUDE_CONFIG_DIR=home)
+            r = self.run_cmd("claude-local", ["--model", VLLM_MODEL, "--yes", "--no-mcp"],
+                             config=cfg, CLAUDE_CONFIG_DIR=home)
             self.assertNotIn("Tool search", r.stderr)
 
     @unittest.skipUnless(HAVE_TOMLLIB, "needs Python 3.11+")
