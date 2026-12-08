@@ -15,12 +15,13 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from fakes import FakeLMStudio, write_config  # noqa: E402
+from fakes import BASALT_MODEL, FakeLMStudio, FakeVLLM, write_config  # noqa: E402
 from launcher.codex import filter_overrides  # noqa: E402
 from launcher.common import LauncherError  # noqa: E402
 from launcher.mcp_filter import Filter  # noqa: E402
 from launcher.selection import split_args  # noqa: E402
 from launcher.tool_filter import FILTER_PATH, cli_filters, config_filters, merged, wrap_server  # noqa: E402
+from launcher.tool_search import tool_search_settings  # noqa: E402
 from test_launcher import FAKE_SERVERS, MODEL, AgentHarness, write_claude_json  # noqa: E402
 
 try:
@@ -100,6 +101,20 @@ class FilterUnitTests(unittest.TestCase):
         self.assertEqual(o.passthrough, ["--continue"])
         with self.assertRaises(LauncherError):
             split_args(["--mcp-tools", "a:x", "--no-mcp"], extra_flags=("--mcp-tools", "--no-mcp"))
+
+
+
+class ToolSearchSettingsTests(unittest.TestCase):
+    def test_auto_true_false(self):
+        self.assertTrue(tool_search_settings({}, "basalt").enabled)
+        self.assertTrue(tool_search_settings({"tool_search": "auto"}, "Basalt").enabled)
+        for engine in ("vllm", "hibana", None):
+            self.assertFalse(tool_search_settings({}, engine).enabled, engine)
+        self.assertTrue(tool_search_settings({"tool_search": True}, "vllm").enabled)
+        self.assertFalse(tool_search_settings({"tool_search": False}, "basalt").enabled)
+        for bad in ("on", 1, None):
+            with self.assertRaises(LauncherError):
+                tool_search_settings({"tool_search": bad}, "basalt")
 
 
 class FilterProcessTests(unittest.TestCase):
@@ -187,6 +202,61 @@ class LauncherTests(AgentHarness):
             servers = self._session_servers(self.agent_record()["argv"])
             self.assertEqual(servers["alpha"], FAKE_SERVERS["alpha"])
             self.assertNotIn("MCP tools", r.stderr)
+
+    def test_claude_tool_search_on_basalt_skips_config_filters(self):
+        home = write_claude_json(os.path.join(self.tmp, "home"), FAKE_SERVERS)
+        with FakeVLLM("basalt") as srv:
+            cfg = write_config(self.tmp, [{"provider": "vllm", "url": srv.url}],
+                               mcp_tools={"gamma": ["g1"]})
+            r = self.run_cmd("claude-local", ["--model", BASALT_MODEL, "--yes", "--mcp"],
+                             config=cfg, CLAUDE_CONFIG_DIR=home)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            argv, env = self.agent_record()["argv"], self.agent_record()["env"]
+            flag_env = json.loads(argv[argv.index("--settings") + 1])["env"]
+            for e in (env, flag_env):
+                self.assertEqual(e["ENABLE_TOOL_SEARCH"], "true")
+                self.assertNotIn("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS", e)
+            # gamma isn't wrapped, so there is no session file (web_search is off in tests)
+            self.assertNotIn("--mcp-config", argv)
+            self.assertIn("Tool search", r.stderr)
+            self.assertIn("auto: Basalt server", r.stderr)
+            self.assertNotIn("only gamma", r.stderr)
+            os.remove(self.out)
+
+            # --mcp-tools still applies with tool search on
+            r = self.run_cmd("claude-local", ["--model", BASALT_MODEL, "--yes", "--mcp-tools",
+                                              "alpha:a1"], config=cfg, CLAUDE_CONFIG_DIR=home)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            servers = self._session_servers(self.agent_record()["argv"])
+            self.assertEqual(servers["alpha"]["args"][:4], ["-I", FILTER_PATH, "--keep", "a1"])
+            os.remove(self.out)
+
+            # tool_search: false keeps the old behaviour on Basalt
+            cfg = write_config(self.tmp, [{"provider": "vllm", "url": srv.url}],
+                               mcp_tools={"gamma": ["g1"]}, claude={"tool_search": False})
+            r = self.run_cmd("claude-local", ["--model", BASALT_MODEL, "--yes", "--mcp"],
+                             config=cfg, CLAUDE_CONFIG_DIR=home)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            env = self.agent_record()["env"]
+            self.assertNotIn("ENABLE_TOOL_SEARCH", env)
+            self.assertEqual(env["CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS"], "1")
+            self.assertIn("gamma", self._session_servers(self.agent_record()["argv"]))
+
+    def test_claude_tool_search_off_elsewhere(self):
+        home = write_claude_json(os.path.join(self.tmp, "home"), FAKE_SERVERS)
+        with FakeLMStudio("one") as srv:
+            r = self.run_cmd("claude-local", ["--model", MODEL, "--yes", "--mcp"], url=srv.url,
+                             CLAUDE_CONFIG_DIR=home)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            env = self.agent_record()["env"]
+            self.assertNotIn("ENABLE_TOOL_SEARCH", env)
+            self.assertEqual(env["CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS"], "1")
+            self.assertIn("off (auto: on only for Basalt servers)", r.stderr)
+            os.remove(self.out)
+            # --no-mcp: no row at all
+            r = self.run_cmd("claude-local", ["--model", MODEL, "--yes", "--no-mcp"], url=srv.url,
+                             CLAUDE_CONFIG_DIR=home)
+            self.assertNotIn("Tool search", r.stderr)
 
     @unittest.skipUnless(HAVE_TOMLLIB, "needs Python 3.11+")
     def test_codex_mcp_tools(self):

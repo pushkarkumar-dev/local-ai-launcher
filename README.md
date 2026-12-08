@@ -203,7 +203,7 @@ Servers are listed in `config/config.json` (created by `install.sh`; git-ignored
   ```
 
 - **MCP question:** `"claude": { "mcp": "ask" }` is the default. Use `"on"` or `"off"` to stop asking, or `"pick"` to go straight to the server checklist.
-- **Tools per server:** a top-level `"mcp_tools": { "comfy-gateway": ["queue_run", "get_run", "run_edit_image_qwen*"] }` filters that server in every session of either launcher that loads it. `--mcp-tools` for the same server replaces the list for that run.
+- **Tools per server:** a top-level `"mcp_tools": { "comfy-gateway": ["queue_run", "get_run", "run_edit_image_qwen*"] }` filters that server in every session of either launcher that loads it, except claude-local sessions with tool search on. `--mcp-tools` for the same server replaces the list for that run.
 - **Other settings:** `LOCAL_AI_LAUNCHER_CONFIG=/path/to/config.json` uses another config file. `LOCAL_AI_LAUNCHER_TIMEOUT=5` changes the connection timeout in seconds.
 
 ### LM Studio and LM Link
@@ -271,7 +271,7 @@ Claude Code speaks the **Anthropic Messages API** (`POST /v1/messages`), which L
 
 - **Environment variables, child process only:** `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN` (placeholder `lmstudio` / `vllm`, or the value of `$LMSTUDIO_API_KEY` / `$VLLM_API_KEY`), and `ANTHROPIC_MODEL`, `ANTHROPIC_DEFAULT_{OPUS,SONNET,HAIKU,FABLE}_MODEL`, `ANTHROPIC_SMALL_FAST_MODEL` and `CLAUDE_CODE_SUBAGENT_MODEL`, all set to the selected model. Your `"model": "opus"` setting, `/model`, subagents and background tasks therefore all stay on the local model and never ask LM Studio to load another one.
 - **Context:** `CLAUDE_CODE_MAX_CONTEXT_TOKENS` is set to the loaded context. Claude Code doesn't recognise local model names and would otherwise guess.
-- **Traffic:** `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1` and `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` (telemetry, error reporting, auto-update checks). Both can be changed under `"claude"` in the config.
+- **Traffic:** `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1` and `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` (telemetry, error reporting, auto-update checks). Both can be changed under `"claude"` in the config. On a Basalt server the first is replaced by `ENABLE_TOOL_SEARCH=true` (see [Tool search](#tool-search-claude-local)).
 - **Removed from the child:** `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, the Bedrock/Vertex/Foundry switches and URLs, `ANTHROPIC_CUSTOM_HEADERS` and `ANTHROPIC_BETAS`.
 - **`--settings '{"env":{…}}'`:** carries the same non-secret routing variables. Flag settings outrank `~/.claude/settings.json` and project settings, so an `env` block there can't send traffic back to Anthropic. The token never goes on the command line, where `ps` could show it.
 - **Also passed:** `--model <id>`.
@@ -453,9 +453,25 @@ with **your own Claude Code login** (your subscription; no API key, no separate 
 | 2026-12-07, real Exa, Tavily and Claude: the chain alone, then with Exa unreachable, then with a wrong Tavily key | Exa 0.3–0.5 s; with Exa unreachable Tavily answered (0.3 s), with a wrong Tavily key Claude answered (19 s), each with the note |
 | 2026-12-07, `claude-local --no-mcp -p` on LM Studio (Qwen4 35B A3B Uncensored on the Spark): "latest vLLM release and date" | one `web_search` (answered by Exa) → v0.34.0, 16 Nov 2026, with the GitHub source; 31 s, 2 turns, no WebFetch needed |
 
+### Tool search (claude-local)
+
+Claude Code can leave MCP tool definitions out of each request until the model asks for one: its `ToolSearch` tool answers `select:NAME` with `tool_reference` blocks, and the server adds those tools' definitions. That needs Claude Code's experimental betas, which claude-local otherwise turns off (`CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1`) because not every server accepts the extra request fields; `ENABLE_TOOL_SEARCH=true` alone changes nothing while they are off.
+
+- **When it is on:** `"tool_search"` under `"claude"`: `"auto"` (default) turns it on for Basalt servers (`owned_by: "basalt"` in `/v1/models`), where it was tested; `true` for every server; `false` never. The launch summary shows a *Tool search* row.
+- **What changes:** `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS` is not set and `ENABLE_TOOL_SEARCH=true` is. The config's `"mcp_tools"` lists are not applied, since tool search already keeps the definitions out and the model then sees every tool with its own description. A `--mcp-tools` flag still applies. codex-local is unchanged.
+- **Weak models:** the model has to write `select:` queries with exact tool names. An 8B model on LM Studio got it wrong (`select:comfy-gateway get_queue`), found nothing and ran out of context; that is why `"auto"` stays off outside Basalt.
+
+| Test (2026-12-08, Claude Code 2.1.339, comfy-gateway's 114 tools, "call get_queue") | First prompt | Result |
+|---|---|---|
+| Basalt on the DGX Spark, Qwen4 35B A3B, `"mcp_tools"` cut to 6 tools, no tool search | 30,426 tokens | called `get_queue`; 13 s |
+| The same, all 114 tools, tool search | 23,683 tokens | `ToolSearch` → `get_queue`; 10 s |
+| Basalt on the Windows workstation, the same two runs | 30,426 / 23,683 tokens | both called `get_queue`; 3 s each |
+| All 114 tools, no tool search (for scale) | 114,257 tokens | |
+| LM Studio (Mac, qwen3-vl-8b), tool search | 27K tokens | request accepted; the model's search query was wrong |
+
 ### Keeping only some tools of a server (`--mcp-tools`)
 
-A local model has no tool search, so every tool of every loaded MCP server goes into every request in full. One server can be most of the prompt: comfy-gateway's 113 tools are 293 KB, about 77K tokens. `--mcp-tools` keeps only the tools a session needs:
+Without tool search (see above; codex-local, and claude-local on servers other than Basalt), every tool of every loaded MCP server goes into every request in full. One server can be most of the prompt: comfy-gateway's 113 tools are 293 KB, about 77K tokens. `--mcp-tools` keeps only the tools a session needs:
 
 ```bash
 claude-local --mcp-tools 'comfy-gateway:queue_run,get_run,describe_workflow,run_edit_image_qwen*'
@@ -488,6 +504,7 @@ local-ai-launcher/
   launcher/selection.py       shared argument splitting, server/model selection, summary
   launcher/claude.py          claude-local
   launcher/tool_filter.py     --mcp-tools / "mcp_tools": parsing and wrapping a server's command
+  launcher/tool_search.py     claude-local: when Claude Code's tool search is turned on
   launcher/mcp_filter.py      stdio proxy that keeps only some tools of an MCP server
   launcher/compat_shim.py     127.0.0.1 compatibility shim (system/developer messages)
   launcher/web_search.py      claude-local's web_search settings and MCP server entry

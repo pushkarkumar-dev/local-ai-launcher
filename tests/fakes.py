@@ -317,7 +317,7 @@ if "--version" in sys.argv[1:2]:
     print("{version}")
     sys.exit(0)
 keep = {{k: v for k, v in os.environ.items()
-        if k.startswith(("ANTHROPIC_", "CLAUDE_CODE_", "LMSTUDIO_", "OPENAI_"))}}
+        if k.startswith(("ANTHROPIC_", "CLAUDE_CODE_", "LMSTUDIO_", "OPENAI_", "ENABLE_TOOL_SEARCH"))}}
 with open(os.environ["FAKE_AGENT_OUT"], "w") as f:
     json.dump({{"argv": sys.argv[1:], "env": keep}}, f)
 '''

@@ -37,6 +37,7 @@
     "compat_shim": true,
     "mcp": "ask",
     "disable_experimental_betas": true,
+    "tool_search": "auto",
     "disable_nonessential_traffic": true,
     "extra_env": {},
     "web_search": {"enabled": true, "order": ["exa", "tavily", "claude"], "model": "haiku", "timeout_seconds": 120, "exa_key_env": "EXA_API_KEY", "tavily_key_env": "TAVILY_API_KEY", "tavily_depth": "basic"},

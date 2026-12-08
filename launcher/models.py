@@ -27,6 +27,7 @@ class ModelInfo:
     vision: Optional[bool] = None
     reasoning: Optional[bool] = None
     swap_in: bool = False                     # not loaded; the server loads it on request (Basalt)
+    engine: Optional[str] = None              # serving engine as /v1/models names it (vllm, hibana, basalt)
     extra: Dict[str, str] = field(default_factory=dict)
 
     @property

@@ -30,6 +30,7 @@ from .mcp_servers import (McpServer, describe, find_servers, load_last_choice,
                           remove_stale_session_configs, save_last_choice, session_config_path,
                           write_session_config)
 from .tool_filter import Filters, cli_filters, is_stdio, merged, summary, wrap_server
+from .tool_search import tool_search_settings
 from .selection import (LaunchOptions, Target, confirm_launch, resolve_target,
                         route_check_model, show_summary, split_args, wants_info_only)
 from .terminal_ui import MenuItem, TerminalUI
@@ -110,6 +111,13 @@ set; 1 credit), then a short headless `claude -p` search with your own Claude
 Code login (Haiku, about 10-20 s), until one gives results. WebFetch is
 unchanged. Settings: "web_search" under "claude" in config/config.json, e.g.
 {"order": ["exa", "tavily", "claude"], "tavily_depth": "basic"}.
+
+Tool search: on Basalt servers claude-local turns on Claude Code's tool
+search, so MCP tool definitions are sent only when the model asks for one
+(comfy-gateway's 114 tools: a 24K-token first prompt instead of 114K). It
+needs Claude Code's experimental betas, which stay off on other servers.
+Set "tool_search" under "claude" to true (every server) or false (never).
+While it is on, "mcp_tools" in the config is not applied; --mcp-tools is.
 
 Permission mode: claude-local starts Claude Code in acceptEdits, not auto.
 Auto mode's safety check runs on the local model (25-80 s per tool call, and
@@ -338,12 +346,13 @@ def build_launch(target: Target, settings: Settings, claude_path: str,
                  passthrough: List[str], base_env: Dict[str, str],
                  base_url: Optional[str] = None, strict_mcp: bool = False,
                  mcp_config: Optional[str] = None, allow_tools: Tuple[str, ...] = (),
-                 perm_mode: Optional[str] = None
+                 perm_mode: Optional[str] = None, tool_search: bool = False
                  ) -> Tuple[List[str], Dict[str, str], List[Tuple[str, str]]]:
     """Return (argv, child_env, env lines for display). Display lines never
     contain a real token. base_url replaces the server URL (used for the shim).
     strict_mcp adds --strict-mcp-config; mcp_config adds --mcp-config FILE;
-    allow_tools are pre-approved (the launcher's own web_search)."""
+    allow_tools are pre-approved (the launcher's own web_search). tool_search
+    keeps the experimental betas on (tool search needs them) and forces it on."""
     model = target.model
     opts = settings.claude
     upstream = target.provider.anthropic_base_url(target.endpoint)
@@ -353,7 +362,9 @@ def build_launch(target: Target, settings: Settings, claude_path: str,
         routing[var] = model.id
     if model.context_length:
         routing["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] = str(model.context_length)
-    if opts.get("disable_experimental_betas", True):
+    if tool_search:
+        routing["ENABLE_TOOL_SEARCH"] = "true"
+    elif opts.get("disable_experimental_betas", True):
         routing["CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS"] = "1"
     if opts.get("disable_nonessential_traffic", True):
         routing["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
@@ -410,7 +421,7 @@ def build_launch(target: Target, settings: Settings, claude_path: str,
         ("ANTHROPIC_MODEL + DEFAULT_{OPUS,SONNET,HAIKU,FABLE}_MODEL + SUBAGENT", model.id),
     ]
     for k in ("CLAUDE_CODE_MAX_CONTEXT_TOKENS", "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS",
-              "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"):
+              "ENABLE_TOOL_SEARCH", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"):
         if k in routing:
             display.append((k, routing[k]))
     for k in extra:
@@ -494,7 +505,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         shim = use_shim(settings, opts)
         mcp = choose_mcp(settings, opts, ui)
         cli = cli_filters(opts.mcp_tools)
-        session_servers, used = apply_tool_filters(mcp, merged(settings.mcp_tools, cli), cli)
+        tsearch = tool_search_settings(settings.claude, target.model.engine)
+        config_filters = {} if tsearch.enabled else settings.mcp_tools
+        session_servers, used = apply_tool_filters(mcp, merged(config_filters, cli), cli)
         search = web_search_settings(settings.claude, opts.no_web_search, claude_path)
         if search.enabled and mcp.source == "your --mcp-config":
             search = WebSearch(False, reason="off: you passed your own --mcp-config")
@@ -506,11 +519,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         cmd, env, env_lines = build_launch(
             target, settings, claude_path, opts.passthrough, dict(os.environ),
             base_url=SHIM_PLACEHOLDER if shim else None, strict_mcp=mcp.strict,
-            mcp_config=mcp_file, allow_tools=search.allowed_tools(), perm_mode=perm)
+            mcp_config=mcp_file, allow_tools=search.allowed_tools(), perm_mode=perm,
+            tool_search=tsearch.enabled)
         ver = version_text.split(" (")[0] if version_text else ""
         total = len(find_servers()) if mcp.mode == "pick" else 0
         rows = [("MCP", mcp.summary_row(total)), ("Search", search.summary_row()),
                 ("Mode", perm_row)]
+        if mcp.mode != "none":
+            rows.append(("Tool search", tsearch.summary_row()))
         if used:
             rows.append(("MCP tools", "only " + summary(used)))
         show_summary(ui, "Claude Code", ver, target, PROTOCOL, display_command(cmd), env_lines,
@@ -540,7 +556,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             cmd, env, _ = build_launch(target, settings, claude_path, opts.passthrough,
                                        dict(os.environ), base_url=f"http://127.0.0.1:{port}",
                                        strict_mcp=mcp.strict, mcp_config=mcp_file,
-                                       allow_tools=search.allowed_tools(), perm_mode=perm)
+                                       allow_tools=search.allowed_tools(), perm_mode=perm,
+                                       tool_search=tsearch.enabled)
         ui.line(ui.style.green("Launching Claude Code…"))
         ui.line()
         sys.stdout.flush()

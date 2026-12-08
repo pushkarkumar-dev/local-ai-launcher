@@ -473,6 +473,7 @@ def parse_vllm_models(data: dict) -> Tuple[List[ModelInfo], List[ModelInfo], Lis
                             or _int_or_none(meta.get("n_ctx")) or None),
             vision=("image" in modalities) if isinstance(modalities, list) else None,
             swap_in=state == "swap",
+            engine=str(m["owned_by"]) if m.get("owned_by") else None,
             extra=extra,
         ))
     return out, swap, not_loaded
