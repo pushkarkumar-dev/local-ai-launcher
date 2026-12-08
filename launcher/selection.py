@@ -11,7 +11,8 @@ from .common import (EXIT_USAGE, LauncherError, is_public_ip_literal, print_warn
 from .config import KNOWN_PROVIDERS, Endpoint, Settings, cli_endpoint
 from .models import ModelInfo, detail_lines, format_context, model_warnings
 from .providers import (AUTH_ERROR, NOT_RUNNING, PROVIDERS, RUNNING, TIMEOUT, Provider,
-                        ProbeResult, implemented_provider_ids, probe_all)
+                        ProbeResult, detectable_provider_ids, implemented_provider_ids,
+                        probe_all)
 from .terminal_ui import MenuItem, TerminalUI
 
 NO_MODELS_MESSAGE = "No models currently loaded. Load a model in LM Studio or Ollama and retry."
@@ -153,7 +154,7 @@ URL_VARS_HINT = "Set LMSTUDIO_URL / VLLM_URL (or pass --url) to use another serv
 def candidate_endpoints(settings: Settings, opts: LaunchOptions, ui: TerminalUI) -> List[Endpoint]:
     _validate_provider(opts.provider)
     if opts.url:
-        pids = [opts.provider] if opts.provider else implemented_provider_ids()
+        pids = [opts.provider] if opts.provider else detectable_provider_ids()
         eps = [cli_endpoint(pid, opts.url) for pid in pids]
         for configured in settings.endpoints:
             if configured.provider in pids and configured.url == eps[0].url:

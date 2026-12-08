@@ -202,6 +202,8 @@ Servers are listed in `config/config.json` (created by `install.sh`; git-ignored
   export LMSTUDIO_API_KEY="$(security find-generic-password -s lmstudio-api -w)"
   ```
 
+  Or give the endpoint `"api_key_file": "~/.config/…/name.key"`, the **path** of a file that holds the token (mode 600). It is read at launch only when the `api_key_env` variable is unset, and never printed: the launcher shows only where the token came from.
+
 - **MCP question:** `"claude": { "mcp": "ask" }` is the default. Use `"on"` or `"off"` to stop asking, or `"pick"` to go straight to the server checklist.
 - **Tools per server:** a top-level `"mcp_tools": { "comfy-gateway": ["queue_run", "get_run", "run_edit_image_qwen*"] }` filters that server in every session of either launcher that loads it, except claude-local sessions with tool search on. `--mcp-tools` for the same server replaces the list for that run.
 - **Other settings:** `LOCAL_AI_LAUNCHER_CONFIG=/path/to/config.json` uses another config file. `LOCAL_AI_LAUNCHER_TIMEOUT=5` changes the connection timeout in seconds.
@@ -260,6 +262,35 @@ Tested again 2026-12-04 on Basalt main f374a95d, serving Qwen4 35B A3B and Inkli
 | Live `claude-local --provider vllm --no-mcp -p …` | ✅ used the Read tool and answered correctly; 46 s, 2 turns |
 | Live `codex-local --provider vllm exec …` | ✅ ran `cat` through its shell tool and answered correctly; 101 s, 2 turns of about 85K prompt tokens each (see Known limitations), 83K of the second served from vLLM's prefix cache |
 | `~/.claude/settings.json`, `~/.codex/config.toml`, `~/.codex/auth.json` | ✅ byte-identical before and after |
+
+### OpenAI-compatible cloud APIs (Nebius Token Factory), codex-local only
+
+The `openai` provider is for a cloud service that speaks OpenAI's APIs and needs a token, such as [Nebius Token Factory](https://docs.tokenfactory.nebius.com/api-reference/introduction):
+
+```json
+{ "provider": "openai", "name": "Nebius Token Factory",
+  "url": "https://api.tokenfactory.nebius.com",
+  "api_key_env": "NEBIUS_API_KEY", "api_key_file": "~/.config/nebius/tokenfactory.key" }
+```
+
+- **codex-local only.** Nebius has no Anthropic Messages API (`/v1/messages` and the usual `/anthropic/…` paths answer 404), so claude-local leaves these servers out of its list and refuses `--provider openai`. doctor checks only `/v1/responses` on them.
+- **Models:** every model the service lists, from `GET /v1/models?verbose=true`, with its context, image input, reasoning and price per million tokens. Models that report features without `tools` (embeddings, plain chat) are left out. Nothing is ever loaded: they all serve all the time. You pay per token.
+- **Never guessed:** a `--url` without `--provider` doesn't try this provider (LM Studio and vLLM answer `/v1/models` too).
+- **Token:** Codex reads it from the `api_key_env` variable (`env_key`). With `api_key_file`, the launcher puts it in that variable for the Codex process only.
+- **Web search off:** codex-local sets `web_search="disabled"`. Codex's web search runs only on OpenAI's own servers, and Nebius rejected a request carrying it next to many other tools (`Unsupported tool type in client tool search`).
+
+Tested 2026-12-08 (`codex-local --provider openai --no-mcp exec …`, "count the .py files with a shell command"):
+
+| Model | Result |
+|---|---|
+| `deepseek-ai/DeepSeek-V4.1-Flash-1017` | ✅ read a file and ran `git log`, correct, 8.5 s |
+| `zai-org/GLM-5.3-Flash` | ✅ correct, 8 s (❌ before web search was turned off) |
+| `moonshotai/Kimi-K3.1-Pro` | ✅ correct, 8 s |
+| `MiniMaxAI/MiniMax-M3.1-Flash`, `Qwen/Qwen3.8-27B` | ✅ ran the command, 6-7 s (counted a little differently) |
+| `nvidia/Nemotron-3_5-Lightning` | ❌ Nebius serves it with a stricter Responses API that rejects fields Codex always sends (`include`, and the `namespace` tool type) |
+| `openai/gpt-oss-120b` | ❌ "This model does not support Responses API" on Nebius |
+
+Those two work in tools that use Chat Completions (OpenCode).
 
 ---
 
@@ -503,7 +534,7 @@ local-ai-launcher/
   bin/claude-local, bin/codex-local, bin/local-ai-launcher   entry points (symlinked into ~/bin)
   launcher/common.py          errors, output, URL checks, HTTP, secret handling
   launcher/config.py          config file + environment overrides → endpoints
-  launcher/providers.py       LM Studio and vLLM providers, LM Link devices, planned Ollama
+  launcher/providers.py       LM Studio, vLLM and cloud (OpenAI-compatible) providers, LM Link devices, planned Ollama
   launcher/models.py          model metadata and how it is shown
   launcher/terminal_ui.py     arrow-key / numbered menus, confirmation
   launcher/selection.py       shared argument splitting, server/model selection, summary

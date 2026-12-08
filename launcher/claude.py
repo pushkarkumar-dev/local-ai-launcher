@@ -19,13 +19,14 @@ from __future__ import annotations
 import json
 import os
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Dict, List, Optional, Tuple
 
 from .common import (EXIT_CANCELLED, EXIT_ERROR, EXIT_USAGE, STYLE, Cancelled, LauncherError,
                      cli_version, eprint, print_error, print_warning, shell_quote_cmd,
                      start_compat_shim, which)
 from .config import Settings, load_settings
+from .providers import PROVIDERS
 from .mcp_servers import (McpServer, describe, find_servers, load_last_choice,
                           remove_stale_session_configs, save_last_choice, session_config_path,
                           write_session_config)
@@ -141,6 +142,19 @@ Nothing is written to ~/.claude; `claude` keeps working exactly as before.
 """
 
 SHIM_PLACEHOLDER = "http://127.0.0.1:<port>"
+
+
+def messages_servers_only(settings: Settings, opts: LaunchOptions) -> Settings:
+    """Claude Code needs the Anthropic Messages API: leave out servers whose
+    provider doesn't offer it (OpenAI-compatible cloud APIs such as Nebius,
+    which codex-local uses), and refuse --provider naming one."""
+    prov = PROVIDERS.get(opts.provider or "")
+    if prov is not None and not prov.serves_messages:
+        raise LauncherError(f"claude-local can't use --provider {opts.provider}: "
+                            f"{prov.label} servers have no Anthropic Messages API.",
+                            hint=prov.upgrade_hint, exit_code=EXIT_USAGE)
+    return replace(settings, endpoints=[e for e in settings.endpoints
+                                        if PROVIDERS[e.provider].serves_messages])
 
 PERMISSION_MODES = ("acceptEdits", "auto", "bypassPermissions", "manual", "dontAsk", "plan")
 DEFAULT_PERMISSION_MODE = "acceptEdits"
@@ -415,7 +429,7 @@ def build_launch(target: Target, settings: Settings, claude_path: str,
     display: List[Tuple[str, str]] = [
         ("ANTHROPIC_BASE_URL", shown_url),
         ("ANTHROPIC_AUTH_TOKEN",
-         f"<from ${target.endpoint.api_key_env}>" if token
+         f"<from {target.provider.token_source(target.endpoint)}>" if token
          else f"{target.provider.placeholder_token} (placeholder; "
               f"${target.endpoint.api_key_env} is not set)"),
         ("ANTHROPIC_MODEL + DEFAULT_{OPUS,SONNET,HAIKU,FABLE}_MODEL + SUBAGENT", model.id),
@@ -479,7 +493,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             os.execv(claude_path, [claude_path] + opts.passthrough)
         check_conflicts(opts.passthrough)
 
-        settings = load_settings()
+        settings = messages_servers_only(load_settings(), opts)
         ui = TerminalUI()
         ui.banner("Claude Code · self-hosted models")
 

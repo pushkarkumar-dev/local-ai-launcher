@@ -4,9 +4,10 @@ Each provider knows how to check a server, list the models that are loaded
 right now, and which base URLs the Claude (Anthropic Messages) and Codex
 (OpenAI Responses) integrations use.
 
-LM Studio and vLLM are implemented. Ollama is registered as a planned
-provider: doctor can see whether it answers, but the launchers refuse it
-until its class is written and tested.
+LM Studio, vLLM and OpenAI-compatible cloud APIs (codex-local only) are
+implemented. Ollama is registered as a planned provider: doctor can see
+whether it answers, but the launchers refuse it until its class is written
+and tested.
 """
 
 from __future__ import annotations
@@ -82,11 +83,31 @@ class Provider:
     placeholder_token = ""
     start_hint = ""
     upgrade_hint = ""  # shown when a required API route is missing
+    serves_messages = True   # offers the Anthropic Messages API (claude-local)
+    detectable = True        # tried when --url is given without --provider
+    codex_overrides: Tuple[str, ...] = ()  # extra `codex -c` settings for this provider
 
     # --- auth -------------------------------------------------------------
     def token(self, endpoint: Endpoint) -> Optional[str]:
+        """$api_key_env, else the contents of api_key_file. Never printed."""
         value = os.environ.get(endpoint.api_key_env, "")
-        return value or None
+        if value:
+            return value
+        if endpoint.api_key_file:
+            try:
+                with open(endpoint.api_key_file, "r", encoding="utf-8") as f:
+                    return f.read().strip() or None
+            except OSError:
+                return None
+        return None
+
+    def token_source(self, endpoint: Endpoint) -> Optional[str]:
+        """Where the token comes from, for display: '$VAR' or 'file PATH'."""
+        if os.environ.get(endpoint.api_key_env):
+            return f"${endpoint.api_key_env}"
+        if endpoint.api_key_file and self.token(endpoint):
+            return f"file {endpoint.api_key_file}"
+        return None
 
     def auth_headers(self, endpoint: Endpoint) -> Dict[str, str]:
         tok = self.token(endpoint)
@@ -122,12 +143,17 @@ class Provider:
 
     def _http_failure(self, endpoint: Endpoint, err: HttpError, path: str) -> ProbeResult:
         if err.status in (401, 403):
-            if self.token(endpoint):
-                hint = (f"The token in ${endpoint.api_key_env} was rejected. Check it "
+            source = self.token_source(endpoint)
+            if source:
+                hint = (f"The token from {source} was rejected. Check it "
                         f"against the server's API token settings.")
+            elif endpoint.api_key_file:
+                hint = (f"The server requires an API token, and {endpoint.api_key_file} "
+                        f"is missing, empty or unreadable.")
             else:
                 hint = (f"The server requires an API token. Export it as "
-                        f"${endpoint.api_key_env} (never put it in the config file).")
+                        f"${endpoint.api_key_env}, or set \"api_key_file\" on the endpoint "
+                        f"(never put the token itself in the config file).")
             return ProbeResult(endpoint, AUTH_ERROR, f"HTTP {err.status} on {path}", hint=hint)
         if err.status == 404:
             return ProbeResult(
@@ -501,15 +527,118 @@ class PlannedProvider(Provider):
                            f"launcher support is planned for phase 2")
 
 
+class OpenAICompatProvider(Provider):
+    """A cloud service with OpenAI's APIs and a token, e.g. Nebius Token
+    Factory (https://api.tokenfactory.nebius.com, tested 2026-12-08). It
+    serves every model it lists, all the time, so nothing is ever loaded.
+    Codex talks to its /v1/responses. It has no Anthropic Messages API
+    (Nebius answers /v1/messages with 404), so claude-local doesn't offer it.
+
+    GET /v1/models?verbose=true lists each model's context_length,
+    architecture.modality ("text+image->text"), pricing (dollars per token)
+    and supported_features. A model that reports features without "tools"
+    can't run an agent and is left out; so is one that doesn't write text.
+    Not tried when --url comes without --provider: LM Studio and vLLM
+    answer /v1/models too."""
+
+    id = "openai"
+    label = "OpenAI-compatible API"
+    implemented = True
+    placeholder_token = "none"
+    serves_messages = False
+    detectable = False
+    # Codex's web_search tool runs only on OpenAI's servers, and Nebius
+    # rejects a request that carries it alongside many other tools ("Unsupported
+    # tool type in client tool search", GLM-5.3-Flash, 2026-12-08).
+    codex_overrides = ('web_search="disabled"',)
+    start_hint = "Check the URL and this Mac's internet connection."
+    upgrade_hint = ("This service speaks only OpenAI's APIs: use it with codex-local "
+                    "(claude-local needs the Anthropic Messages API).")
+
+    MODELS_PATH = "/v1/models"
+
+    def probe(self, endpoint: Endpoint, timeout: float) -> ProbeResult:
+        try:
+            _, data = http_json("GET", endpoint.url + self.MODELS_PATH + "?verbose=true",
+                                headers=self.auth_headers(endpoint), timeout=timeout)
+        except HttpError as e:
+            if e.kind == "http":
+                return self._http_failure(endpoint, e, self.MODELS_PATH)
+            if e.kind == "invalid_json":
+                return ProbeResult(endpoint, UNSUPPORTED, f"{self.MODELS_PATH} did not return JSON",
+                                   hint="Is this really an OpenAI-compatible API?")
+            return self._network_failure(endpoint, e)
+        if not isinstance(data, dict) or not isinstance(data.get("data"), list):
+            return ProbeResult(endpoint, UNSUPPORTED, f"unexpected response from {self.MODELS_PATH}",
+                               hint="Is this really an OpenAI-compatible API?")
+        models, skipped = parse_openai_models(data, endpoint.context_tokens)
+        detail = f"{len(models)} model{'s' if len(models) != 1 else ''} with tool calls"
+        if skipped:
+            detail += f", {len(skipped)} without"
+        return ProbeResult(endpoint, RUNNING, detail, models=models, downloaded=skipped)
+
+
+def _per_million(value) -> Optional[str]:
+    try:
+        v = float(value) * 1_000_000
+    except (TypeError, ValueError):
+        return None
+    return f"${v:.2f}".rstrip("0").rstrip(".") if v else "$0"
+
+
+def parse_openai_models(data: dict, default_ctx: Optional[int] = None
+                        ) -> Tuple[List[ModelInfo], List[str]]:
+    """(models an agent can use, ids left out) from GET /v1/models?verbose=true."""
+    out: List[ModelInfo] = []
+    skipped: List[str] = []
+    for m in data.get("data", []):
+        if not isinstance(m, dict) or not m.get("id"):
+            continue
+        mid = str(m["id"])
+        feats = m.get("supported_features")
+        arch = m.get("architecture") if isinstance(m.get("architecture"), dict) else {}
+        modality = str(arch.get("modality") or "")
+        inputs, _, outputs = modality.partition("->")
+        if isinstance(feats, list) and "tools" not in feats:
+            skipped.append(mid)
+            continue
+        if outputs and "text" not in outputs:
+            skipped.append(mid)
+            continue
+        extra: Dict[str, str] = {}
+        pricing = m.get("pricing") if isinstance(m.get("pricing"), dict) else {}
+        p_in, p_out = _per_million(pricing.get("prompt")), _per_million(pricing.get("completion"))
+        if p_in and p_out:
+            extra["Price"] = f"{p_in} in / {p_out} out per 1M tokens"
+        ctx = (_int_or_none(m.get("context_length")) or _int_or_none(m.get("max_model_len"))
+               or default_ctx)
+        out.append(ModelInfo(
+            id=mid, provider="openai",
+            display_name=str(m["name"]) if m.get("name") and m["name"] != mid else None,
+            context_length=ctx,
+            vision=("image" in inputs) if inputs else None,
+            tool_use=True if isinstance(feats, list) else None,
+            reasoning=("reasoning" in feats) if isinstance(feats, list) else None,
+            extra=extra,
+        ))
+    return out, skipped
+
+
 PROVIDERS: Dict[str, Provider] = {
     "lmstudio": LMStudioProvider(),
     "ollama": PlannedProvider("ollama", "Ollama", "/api/version"),
     "vllm": VLLMProvider(),
+    "openai": OpenAICompatProvider(),
 }
 
 
 def implemented_provider_ids() -> List[str]:
     return [pid for pid, p in PROVIDERS.items() if p.implemented]
+
+
+def detectable_provider_ids() -> List[str]:
+    """Providers tried on a --url given without --provider."""
+    return [pid for pid, p in PROVIDERS.items() if p.implemented and p.detectable]
 
 
 def get_provider(pid: str) -> Provider:

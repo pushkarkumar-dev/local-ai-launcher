@@ -119,6 +119,7 @@ def build_overrides(target: Target, settings: Settings,
             raise LauncherError("codex.auto_compact_percent must be an integer.")
         if 10 <= pct <= 95:
             ov.append(f"model_auto_compact_token_limit={model.context_length * pct // 100}")
+    ov.extend(target.provider.codex_overrides)
     extra = settings.codex.get("extra_overrides") or []
     if not isinstance(extra, list):
         raise LauncherError("codex.extra_overrides in the config must be a list of strings.")
@@ -303,14 +304,21 @@ def build_launch(target: Target, settings: Settings, codex_path: str,
     for ov in overrides:
         argv += ["-c", ov]
     argv += passthrough
-    env = dict(base_env)  # the token (if any) is already in its own variable
+    env = dict(base_env)
     token = target.provider.token(target.endpoint)
+    var = target.endpoint.api_key_env
+    from_file = bool(token) and not base_env.get(var)
+    if from_file:
+        # From api_key_file: Codex reads tokens from a variable (env_key), so
+        # it goes into this one, for the child process only.
+        env[var] = token
     display: List[Tuple[str, str]] = []
     if base_url:
         display.append(("provider base_url",
                         f"{base_url}  (compat shim → {target.provider.openai_base_url(target.endpoint)})"))
     if token:
-        display.append((target.endpoint.api_key_env, "<set; read by Codex via env_key>"))
+        display.append((var, f"<from file {target.endpoint.api_key_file}; read by Codex via env_key>"
+                        if from_file else "<set; read by Codex via env_key>"))
     return argv, env, display
 
 

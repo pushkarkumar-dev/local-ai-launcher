@@ -227,7 +227,7 @@ def check_servers(quick: bool) -> int:
             if is_public_ip_literal(url_host(ep.url)):
                 warn(f"{ep.url} is a public IP; keep inference servers on the LAN")
             tok = prov.token(ep)
-            tok_note = f"token from ${ep.api_key_env}" if tok else "no token"
+            tok_note = f"token from {prov.token_source(ep)}" if tok else "no token"
             if not prov.implemented:
                 info(f"{head}: {p.detail}")
                 continue
@@ -261,9 +261,13 @@ def check_servers(quick: bool) -> int:
                 ok(f"GET /v1/models: HTTP {status} ({n} ids)", indent=6)
             except HttpError as e:
                 bad(f"GET /v1/models: {e.detail}", indent=6)
-            for path, who, required in (("/v1/messages", "claude-local", True),
-                                        ("/v1/responses", "codex-local", True),
-                                        ("/v1/messages/count_tokens", "claude-local", False)):
+            routes = (("/v1/messages", "claude-local", True),
+                      ("/v1/responses", "codex-local", True),
+                      ("/v1/messages/count_tokens", "claude-local", False))
+            if not prov.serves_messages:
+                info(f"- {prov.label}: codex-local only (no Anthropic Messages API)", indent=6)
+                routes = tuple(r for r in routes if r[1] != "claude-local")
+            for path, who, required in routes:
                 c = prov.check_route(ep, path, settings.timeout_seconds,
                                     p.models[0].id if p.models else None)
                 if c.ok:
@@ -277,15 +281,16 @@ def check_servers(quick: bool) -> int:
                     warn(f"POST {path}: {c.detail}", indent=6)
             if p.models and not quick:
                 m = p.models[0]
-                _generation_check(p, "/v1/messages",
-                                  {"model": m.id, "max_tokens": 8,
-                                   "messages": [{"role": "user", "content": "ping"}]}, 180)
+                if prov.serves_messages:
+                    _generation_check(p, "/v1/messages",
+                                      {"model": m.id, "max_tokens": 8,
+                                       "messages": [{"role": "user", "content": "ping"}]}, 180)
                 _generation_check(p, "/v1/responses",
                                   {"model": m.id, "input": "ping", "max_output_tokens": 16},
                                   180)
     if running == 0:
         print()
-        bad("No LM Studio or vLLM server is reachable.")
+        bad("No inference server is reachable.")
     return 0 if running else 1
 
 

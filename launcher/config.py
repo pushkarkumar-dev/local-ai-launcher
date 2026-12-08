@@ -23,7 +23,7 @@ from .common import LauncherError, normalize_base_url
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
-KNOWN_PROVIDERS = ("lmstudio", "ollama", "vllm")
+KNOWN_PROVIDERS = ("lmstudio", "ollama", "vllm", "openai")
 
 ENV_URL_VARS = {
     "lmstudio": "LMSTUDIO_URL",
@@ -37,6 +37,7 @@ DEFAULT_TOKEN_ENV = {
     "lmstudio": "LMSTUDIO_API_KEY",
     "ollama": "OLLAMA_API_KEY",
     "vllm": "VLLM_API_KEY",
+    "openai": "OPENAI_COMPAT_API_KEY",
 }
 
 BUILTIN_ENDPOINTS = [
@@ -56,6 +57,9 @@ class Endpoint:
     # Context to assume when the server doesn't report one (Hibana doesn't
     # send max_model_len). Never overrides a value the server reports.
     context_tokens: Optional[int] = None
+    # A file holding the token (used when api_key_env is unset). Only the
+    # path is stored; the file is read at launch time and never printed.
+    api_key_file: Optional[str] = None
 
     @property
     def key(self) -> str:
@@ -132,8 +136,17 @@ def _endpoint_from_dict(d: Dict[str, Any], where: str, source: str) -> Endpoint:
     if ctx is not None:
         if isinstance(ctx, bool) or not isinstance(ctx, int) or ctx <= 0:
             raise LauncherError(f"{where}: context_tokens must be a positive integer.")
+    key_file = d.get("api_key_file")
+    if key_file is not None:
+        key_file = str(key_file).strip()
+        # A path, never the token itself pasted into the config.
+        if not key_file or not (key_file.startswith(("/", "~/")) or "/" in key_file):
+            raise LauncherError(
+                f"{where}: api_key_file must be the PATH of a file holding the token "
+                f"(e.g. ~/.config/nebius/tokenfactory.key), not the token.")
+        key_file = os.path.expanduser(key_file)
     return Endpoint(provider=provider, name=name, url=norm, api_key_env=token_env,
-                    source=source, context_tokens=ctx)
+                    source=source, context_tokens=ctx, api_key_file=key_file)
 
 
 def _env_endpoints(provider: str) -> Optional[List[Endpoint]]:
@@ -173,7 +186,7 @@ def load_settings() -> Settings:
         endpoints.append(_endpoint_from_dict(d, f"{path or 'defaults'} endpoint #{i}", source))
 
     # Environment overrides replace that provider's endpoints.
-    for provider in KNOWN_PROVIDERS:
+    for provider in ENV_URL_VARS:
         env_eps = _env_endpoints(provider)
         if env_eps is not None:
             endpoints = [e for e in endpoints if e.provider != provider] + env_eps
